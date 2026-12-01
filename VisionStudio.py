@@ -1708,6 +1708,7 @@ class _Hours(list):
 
 VOLUME_ROTOR_KEY = "volume_rotor_json"
 PINNED_HOURS_KEY = "schedule_pinned_json"
+PLAN_SNAPSHOT_KEY = "plan_snapshot_json"
 
 
 class RotationSchedule:
@@ -1725,6 +1726,8 @@ class RotationSchedule:
         self.hours = _Hours([None] * 24, self)
         self.events = None          # the dated schedules (EventLibrary), set by the app
         self._rotor = None
+        self.frozen_day = None      # today's plan is fixed once it is built: saving a schedule never changes the air
+        self.frozen_hours = [None] * 24
         self.load()
         self.ensure_valid()
         self.tracking = True
@@ -1844,6 +1847,14 @@ class RotationSchedule:
         except Exception:
             pass
         try:
+            snap = json.loads(str(self.settings.value(PLAN_SNAPSHOT_KEY, "{}")))
+            if isinstance(snap, dict) and isinstance(snap.get("hours"), list) and len(snap["hours"]) == 24:
+                self.frozen_day = datetime.strptime(str(snap.get("day")), "%Y-%m-%d").date()
+                self.frozen_hours = [h if isinstance(h, str) else None for h in snap["hours"]]
+        except Exception:
+            self.frozen_day = None
+            self.frozen_hours = [None] * 24
+        try:
             self.pinned = set(int(h) % 24 for h in json.loads(str(self.settings.value(PINNED_HOURS_KEY, "[]"))))
         except Exception:
             self.pinned = set()
@@ -1877,8 +1888,64 @@ class RotationSchedule:
         except Exception:
             return False
 
+    # --- today's plan is fixed when it is built (at midnight, or by Take Over Now) ---
+    def save_snapshot(self):
+        try:
+            self.settings.setValue(PLAN_SNAPSHOT_KEY, json.dumps(
+                {"day": self.frozen_day.strftime("%Y-%m-%d") if self.frozen_day else "", "hours": self.frozen_hours}))
+        except Exception:
+            pass
+
+    def take_snapshot(self):
+        """Fixes today's plan from the schedules as they are saved right now. This is the one place where saved
+        changes reach the air: the midnight build and Take Over Now."""
+        today = datetime.now().date()
+        self.frozen_day = today
+        self.frozen_hours = [self.live_rotation_id_for(today, h) for h in range(24)]
+        self.save_snapshot()
+        return list(self.frozen_hours)
+
+    def ensure_snapshot(self):
+        """The first look at a new day fixes that day's plan (so the midnight build is automatic)."""
+        if self.frozen_day != datetime.now().date():
+            self.take_snapshot()
+
+    def drop_rotation(self, rotation_id):
+        """A rotation that was on air today is gone: its hours take what the saved schedules say now."""
+        today = datetime.now().date()
+        if self.frozen_day != today:
+            return
+        for hour in range(24):
+            if self.frozen_hours[hour] == rotation_id:
+                self.frozen_hours[hour] = self.live_rotation_id_for(today, hour)
+        self.save_snapshot()
+
+    def set_frozen_hour(self, hour, rotation_id):
+        """An hour set by hand (the older hand-set schedule) takes effect at once."""
+        if self.frozen_day == datetime.now().date():
+            self.frozen_hours[hour % 24] = rotation_id
+            self.save_snapshot()
+
+    def pending_hours(self):
+        """The hours of today whose saved plan differs from the plan on air (they change at midnight or Take Over Now)."""
+        if self.events is None:
+            return []
+        today = datetime.now().date()
+        return [h for h in range(24) if self.rotation_id_for(today, h) != self.live_rotation_id_for(today, h)]
+
     def rotation_id_for(self, day, hour):
-        """The rotation for that hour on that day: a running dated schedule wins over the default schedule."""
+        """The rotation on air for that hour. For today it is the plan fixed at midnight; for any other day it is
+        what the saved schedules say."""
+        if self.events is not None and day == datetime.now().date():
+            self.ensure_snapshot()
+            rotation_id = self.frozen_hours[hour % 24]
+            if rotation_id and self.library.find(rotation_id) is not None:
+                return rotation_id
+        return self.live_rotation_id_for(day, hour)
+
+    def live_rotation_id_for(self, day, hour):
+        """What the saved schedules say for that hour on that day: a running dated schedule wins over the default
+        schedule."""
         if self.events is not None:
             try:
                 rotation_id = self.events.rotation_for_hour(day, hour)
@@ -1900,6 +1967,7 @@ class RotationSchedule:
     def set_hour(self, hour, rotation_id):
         self.hours[hour % 24] = rotation_id
         self.save()
+        self.set_frozen_hour(hour, rotation_id)
 
     def describe_day(self, current_hour):
         rows = []
@@ -4380,15 +4448,17 @@ class RotationEngine:
         self._borrow_cache = (0.0, [])
         self._borrow_owner = {}
 
-    def remove_songs_under(self, folders):
+    def remove_songs_under(self, folders, only_missing=False):
         """Takes every queued song that lives in one of these folders out of the queue (the song on air is not
-        cut). Returns how many were removed."""
+        cut). With only_missing, only the songs whose files are gone. Returns how many were removed."""
         bases = tuple(os.path.normcase(os.path.normpath(f)) + os.sep for f in folders if f)
         if not bases:
             return 0
 
         def under(path):
-            return (not is_hour_marker(path)) and os.path.normcase(os.path.normpath(path)).startswith(bases)
+            if is_hour_marker(path) or not os.path.normcase(os.path.normpath(path)).startswith(bases):
+                return False
+            return not (only_missing and os.path.exists(path))
         if self.next_track_cued and not self.is_paused_for_sequence:
             cued = self.get_cued_deck().current_track_path
             if cued and under(cued):
@@ -10140,6 +10210,7 @@ class ScheduleTab(QWidget):
 
     def regenerate(self):
         self.app.rotation_schedule.regenerate_even()
+        self.app.rotation_schedule.take_snapshot()
         self.refresh()
         self.app.rotation.check_rotation_for_hour()
         self.app.update_status("Schedule rebuilt evenly across the 24 hours.")
@@ -12525,6 +12596,7 @@ class HourDetailDialog(QDialog):
         for h in hours:
             if rotation_id and not self.from_schedule:
                 self.app.rotation_schedule.hours[h % 24] = rotation_id
+                self.app.rotation_schedule.set_frozen_hour(h, rotation_id)
             self.app.break_marks.grid[h % 24] = [1 if f else 0 for f in flags]
         self.app.rotation_schedule.save()
         self.app.break_marks.save()
@@ -12835,9 +12907,10 @@ class GenerateScheduleDialog(QDialog):
         self.plan_label.setWordWrap(True)
         self.plan_label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         layout.addWidget(self.plan_label)
-        note = QLabel("Generating rebuilds that day from the schedule on air that day, 0000 through 2300, and replaces every "
-                      "earlier playlist and change for it, including hours that have already passed. For today, the queue is "
-                      "rebuilt from this hour on; the song on the air finishes first.")
+        note = QLabel("Generating rebuilds that day from the saved schedules, 0000 through 2300, and replaces every "
+                      "earlier playlist and change for it, including hours that have already passed. For today, the saved "
+                      "schedules take over now and the queue is rebuilt from this hour on; the song on the air finishes "
+                      "first. Tomorrow's build is done for you at midnight.")
         note.setWordWrap(True)
         note.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         layout.addWidget(note)
@@ -12878,10 +12951,15 @@ class ScheduleTab(QWidget):
         self.live_label.setStyleSheet(f"color: {COLOR_ON_AIR_GREEN}; font-weight: bold;")
         self.live_label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         layout.addWidget(self.live_label)
+        self.pending_label = QLabel("")
+        self.pending_label.setWordWrap(True)
+        self.pending_label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        layout.addWidget(self.pending_label)
         heading = QLabel("Schedules: make a schedule, add its rotations, and give it dates, or no dates for the everyday "
                          "one. The everyday schedule plays whenever no dated schedule does; a dated one such as a holiday "
-                         "takes over between its dates and the everyday one comes back by itself. Saving builds the days; "
-                         "Generate Schedule (Ctrl+Alt+C) rebuilds today or tomorrow after you change something.")
+                         "takes over between its dates and the everyday one comes back by itself. Saving never changes "
+                         "what is on the air: the saved schedules take over at midnight. To switch today at once, press "
+                         "Take Over Now. Generate Schedule (Ctrl+Alt+C) rebuilds today or tomorrow.")
         heading.setWordWrap(True)
         heading.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         layout.addWidget(heading)
@@ -12892,9 +12970,13 @@ class ScheduleTab(QWidget):
         buttons = QHBoxLayout()
         for text, handler in (("New Schedule", self.add_event), ("Edit Selected (Enter)", self.edit_event),
                               ("Remove Selected", self.remove_event),
+                              ("Take Over Now", self.take_over),
                               ("Generate Schedule (Ctrl+Alt+C)", self.generate)):
             btn = QPushButton(text)
             btn.setStyleSheet(BUTTON_STYLE_CONSOLE)
+            btn.setAutoDefault(True)
+            if text == "Take Over Now":
+                btn.setAccessibleDescription("Switches today to the saved schedules at once and rebuilds the queue")
             btn.clicked.connect(handler)
             buttons.addWidget(btn)
         layout.addLayout(buttons)
@@ -12954,8 +13036,11 @@ class ScheduleTab(QWidget):
             self.rotation_combo.addItem(rotation.name, rotation.id)
         self.legacy_box.setVisible(not schedule.scheduled_mode())
         for hour in range(24):
-            rotation = library.find(schedule.rotation_id_for(now.date(), hour))
+            rotation_id = schedule.rotation_id_for(now.date(), hour)
+            rotation = library.find(rotation_id)
             active = events.active_event(now.date(), hour)
+            if active is not None and events.entry_rotation(active, hour) != rotation_id:
+                active = None                   # today's plan was fixed from a schedule that has changed since
             live = hour == now_hour
             flags = self.app.break_marks.grid[hour]
             marks = " ".join(s for s, f in zip(BreakMarks.SLOTS, flags) if f) or "none"
@@ -12971,7 +13056,7 @@ class ScheduleTab(QWidget):
                 self.table.setItem(hour, col, item)
         self.table.setCurrentCell(selected if selected >= 0 else now_hour, 0)
         live_rotation = library.find(schedule.rotation_id_for(now.date(), now_hour))
-        active_now = events.active_event(now.date(), now_hour)
+        active_now = events.find(self.app.current_schedule_id()) if self.app.current_schedule_id() else None
         if schedule.scheduled_mode():
             self.live_label.setText(f"On air now: {hour_label(now_hour)}, "
                                     f"{live_rotation.name if live_rotation else 'no rotation'}"
@@ -12981,6 +13066,19 @@ class ScheduleTab(QWidget):
                                     f"{live_rotation.name if live_rotation else 'no rotation'}"
                                     + ". No schedule has been saved yet; the older automatic spread of rotations is in use")
         self.live_label.setAccessibleName(self.live_label.text())
+        try:
+            pending = schedule.pending_hours()
+            if pending:
+                tomorrow = now.date() + timedelta(days=1)
+                self.pending_label.setText(
+                    "Waiting for midnight: the saved schedules differ from what is on the air today. From midnight: "
+                    + self.app.describe_day_plan(tomorrow) + ". Press Take Over Now to switch today at once.")
+            else:
+                self.pending_label.setText("")
+            self.pending_label.setVisible(bool(pending))
+            self.pending_label.setAccessibleName(self.pending_label.text())
+        except Exception as e:
+            _log_exception(type(e), e, e.__traceback__)
         self.refresh_events()
 
     def open_hour(self, hour):
@@ -13008,6 +13106,7 @@ class ScheduleTab(QWidget):
         if rotation_id:
             for hour in range(24):
                 self.app.rotation_schedule.hours[hour] = rotation_id
+                self.app.rotation_schedule.set_frozen_hour(hour, rotation_id)
             self.app.rotation_schedule.save()
             self.refresh()
             self.app.rotation.check_rotation_for_hour()
@@ -13015,12 +13114,16 @@ class ScheduleTab(QWidget):
 
     def regenerate(self):
         self.app.rotation_schedule.regenerate_even()
+        self.app.rotation_schedule.take_snapshot()
         self.refresh()
         self.app.rotation.check_rotation_for_hour()
         self.app.update_status("Schedule rebuilt evenly across the 24 hours.")
 
     def generate(self):
         self.app.show_generate_schedule()
+
+    def take_over(self):
+        self.app.take_over_now()
 
     # --- named schedules ---
     def refresh_events(self):
@@ -13064,8 +13167,7 @@ class ScheduleTab(QWidget):
             return
         overlaps = library.overlaps(event)
         note = f" It overlaps {', '.join(overlaps)}; the one that starts later wins on the days they share." if overlaps else ""
-        self.app.announce(f"Schedule {event['name']} saved.{note}")
-        self.app.on_events_changed(event, before)
+        self.app.on_events_changed(event, before, lead=f"Schedule {event['name']} saved.{note}")
 
     def remove_event(self):
         event = self.selected_event()
@@ -13077,8 +13179,7 @@ class ScheduleTab(QWidget):
         if answer == QMessageBox.StandardButton.Yes:
             before = self.app.plan_signature()
             self.app.event_library.remove(event["id"])
-            self.app.announce("Schedule removed.")
-            self.app.on_events_changed(None, before)
+            self.app.on_events_changed(None, before, lead="Schedule removed.")
 
 
 class VoiceTrackHourTab(QWidget):
@@ -21580,10 +21681,11 @@ class BroadcastingApp(QWidget):
         return any(self.rotation_schedule.rotation_id_for(today, h) in ids for h in range(24))
 
     def change_category_folder(self, category, folder, quiet=False):
-        """The folder of a category is replaced: its old songs leave the queue, the new ones come in."""
+        """The folder of a category is replaced. The air is not touched: the new music takes over at midnight or Take
+        Over Now. Only queued songs whose files are gone leave the queue now, so nothing tries to play a missing song."""
         old = category.get("folder", "")
         same = os.path.normcase(os.path.normpath(old or "-")) == os.path.normcase(os.path.normpath(folder))
-        removed = 0 if same else self.rotation.remove_songs_under([old])
+        removed = 0 if same else self.rotation.remove_songs_under([old], only_missing=True)
         category["folder"] = folder
         if category.get("type") == "music" and category.get("rotation_id"):
             self.rotation_library.relink_folder(category["rotation_id"], folder)
@@ -21592,15 +21694,18 @@ class BroadcastingApp(QWidget):
         self.category_library._changed()
         files = scan_audio_files(folder)
         self.normalizer.start(files)
-        rebuilt = False
-        if category.get("type") == "music" and self.category_feeds_today(category) and not self.voice_only:
-            self.generate_schedule(datetime.now().date(), quiet=True)
-            rebuilt = True
+        on_air = category.get("type") == "music" and self.category_feeds_today(category)
         self.rotation.forget_song_caches()
         if not quiet:
-            self.announce(f"{category['name']} now uses {folder}: {len(files)} songs found. "
-                          + ("The songs of the old folder left the queue" if removed else "No songs of the old folder were in the queue")
-                          + (", and the queue was rebuilt with the new music." if rebuilt else "."))
+            text = f"{category['name']} now uses {folder}: {len(files)} songs found. "
+            if removed:
+                text += f"{removed} queued song(s) whose files are gone left the queue. "
+            if on_air:
+                text += ("It is on the air today, so the songs already queued keep playing. The new music starts at midnight, "
+                         "or press Take Over Now on the Schedule page.")
+            else:
+                text += "Nothing on the air changed."
+            self.announce(text)
 
     def remove_category(self, category):
         """A category is removed: its songs leave the queue and the rotations that played it stop playing it."""
@@ -21613,7 +21718,7 @@ class BroadcastingApp(QWidget):
         removed = self.rotation.remove_songs_under([folder])
         self.category_library.remove(category["id"])
         if feeds and not self.voice_only:
-            self.generate_schedule(datetime.now().date(), quiet=True)
+            self.generate_schedule(datetime.now().date(), quiet=True, retake=False)
         text = f"Category {category['name']} removed. {removed} of its songs left the queue."
         if names:
             text += " The rotation " + ", ".join(names) + " no longer plays it."
@@ -21674,28 +21779,31 @@ class BroadcastingApp(QWidget):
         return any(self.rotation_schedule.rotation_id_for(today, h) == rotation_id for h in range(24))
 
     def update_rotation(self, rotation, name, category_ids):
-        feeds = self.rotation_in_today_plan(rotation.id)
+        feeds = self.rotation_in_today_plan(rotation.id)    # on the air today: the change waits for midnight or Take Over Now
         if name and name != rotation.name:
             self.rotation_library.rename_rotation(rotation.id, name)
         self.rotation_library.set_categories(rotation.id, category_ids)
         self.rotation.forget_song_caches()
         self.normalizer.start(rotation.track_paths())
         text = f"Rotation {rotation.name} saved: {len(rotation.track_paths())} songs."
-        if feeds and not self.voice_only:
-            self.generate_schedule(datetime.now().date(), quiet=True)
-            text += " Today's playlists and the queue were rebuilt."
+        if feeds:
+            text += (" It is on the air today, so the playlists and the queue stay as they are. The change starts at midnight, "
+                     "or press Take Over Now on the Schedule page.")
+        else:
+            text += " Nothing on the air changed."
         self.announce(text)
 
     def remove_rotation(self, rotation):
         feeds = self.rotation_in_today_plan(rotation.id)
         schedules = self.event_library.forget_rotation(rotation.id)
         self.rotation_library.remove_rotation(rotation.id)
+        self.rotation_schedule.drop_rotation(rotation.id)
         self.rotation.forget_song_caches()
         text = f"Rotation {rotation.name} removed."
         if schedules:
             text += " The schedule " + ", ".join(schedules) + " no longer plays it; add another rotation to it."
         if feeds and not self.voice_only and self.rotation_schedule.scheduled_mode():
-            self.generate_schedule(datetime.now().date(), quiet=True)
+            self.generate_schedule(datetime.now().date(), quiet=True, retake=False)
         self.announce(text)
 
     # --- schedules ---
@@ -21712,10 +21820,20 @@ class BroadcastingApp(QWidget):
             return None
 
     def current_schedule_id(self):
+        """The schedule on the air now: the one that holds the rotation of today's fixed plan for this hour."""
         try:
             now = datetime.now()
-            event = self.event_library.active_event(now.date(), now.hour)
-            return event["id"] if event else None
+            moment = datetime(now.year, now.month, now.day, now.hour, 0)
+            on_air = self.rotation_schedule.rotation_id_for(now.date(), now.hour)
+            library = self.event_library
+            candidates = library.running_events(moment)
+            default = library.default_event()
+            if default is not None:
+                candidates = candidates + [default]
+            for event in candidates:
+                if library.entry_rotation(event, now.hour) == on_air:
+                    return event["id"]
+            return getattr(self, "_active_schedule_id", None)      # the schedule that played it is gone: keep saying what was said
         except Exception:
             return None
 
@@ -21771,29 +21889,60 @@ class BroadcastingApp(QWidget):
                 text += " Kept, now reading their music category: " + ", ".join(converted) + "."
             self.announce(text)
 
-    def on_events_changed(self, event, before=None):
-        """A schedule was saved or removed: if today's plan changed, today's playlists and the queue are rebuilt."""
+    def on_events_changed(self, event, before=None, lead=""):
+        """A schedule was saved or removed. The air is not touched: today keeps its plan, and the saved schedules take
+        over at midnight or when Take Over Now is pressed. Says in plain words what will happen."""
         try:
             self.retire_legacy_if_needed()
         except Exception as e:
             _log_exception(type(e), e, e.__traceback__)
         self.refresh_schedule_views()
+        text = lead
         try:
-            after = self.plan_signature()
-            if before is None or after != before:
-                if self.rotation_library.rotations and not self.voice_only:
-                    self.generate_schedule(datetime.now().date(), quiet=True)
+            text += self.pending_note()
         except Exception as e:
             _log_exception(type(e), e, e.__traceback__)
+        if text.strip():
+            RUN_LOG.write("SCHEDULE", text.strip())
+            self.announce(text.strip())
         self.check_schedule_change()
-        self.rotation.check_rotation_for_hour()
+
+    def pending_note(self):
+        """What is on the air today, what plays from midnight, and what to press to switch today at once."""
+        today = datetime.now().date()
+        tomorrow = today + timedelta(days=1)
+        now_plan = self.describe_day_plan(today)
+        next_plan = self.describe_day_plan(tomorrow)
+        pending = self.rotation_schedule.pending_hours()
+        if pending:
+            text = (f" Nothing on the air changed. Today keeps playing: {now_plan}. From midnight: {next_plan}. "
+                    "To switch today at once, press Take Over Now on the Schedule page.")
+        elif now_plan == next_plan:
+            text = f" Nothing on the air changed. Today and tomorrow play: {now_plan}."
+        else:
+            text = f" Nothing on the air changed. Today plays: {now_plan}. From midnight: {next_plan}."
+        gaps = [h for h in range(24) if not self.rotation_schedule.rotation_id_for(tomorrow, h)]
+        if gaps:
+            text += (" Warning: tomorrow these hours have no rotation, and the station keeps playing what it has: "
+                     + ", ".join(hour_label(h) for h in gaps[:8]) + (", ..." if len(gaps) > 8 else "") + ".")
+        return text
+
+    def take_over_now(self):
+        """Take Over Now (Schedule page): today is rebuilt from the schedules as they are saved right now."""
+        if self.voice_only:
+            self.announce("Voice tracking only is on. Turn it off in the Voice Track menu to take over.")
+            return
+        self.generate_schedule(datetime.now().date())
 
     def describe_day_plan(self, day):
         """Plain words for what plays when on that day, for example 'Automation 0000 to 0559; Holiday 0600 to 2359'."""
         groups = []
         for hour in range(24):
-            rotation = self.rotation_library.find(self.rotation_schedule.rotation_id_for(day, hour))
+            rotation_id = self.rotation_schedule.rotation_id_for(day, hour)
+            rotation = self.rotation_library.find(rotation_id)
             event = self.event_library.active_event(day, hour)
+            if event is not None and self.event_library.entry_rotation(event, hour) != rotation_id:
+                event = None            # today's fixed plan came from a schedule that has changed since
             key = (event["name"] if event else "", rotation.name if rotation else "nothing")
             if groups and groups[-1][0] == key:
                 groups[-1][2] = hour
@@ -21818,9 +21967,10 @@ class BroadcastingApp(QWidget):
             return
         self.generate_schedule(dialog.chosen_day())
 
-    def generate_schedule(self, day, quiet=False):
-        """Rebuilds that day's playlists from the schedule on air that day, replacing everything made before. For today
-        the queue is rebuilt from this hour on. Says in plain words what it did."""
+    def generate_schedule(self, day, quiet=False, retake=True):
+        """Rebuilds that day's playlists from the saved schedules, replacing everything made before. For today the
+        saved schedules are fixed as today's plan first (Take Over Now) and the queue is rebuilt from this hour on.
+        Says in plain words what it did."""
         if self._generating_day:
             self.announce("The playlists are already being built. Try again in a moment.")
             return False
@@ -21828,6 +21978,8 @@ class BroadcastingApp(QWidget):
             self.announce("There are no rotations yet. Make a rotation on the Rotations page and put it in a schedule.")
             return False
         today = datetime.now().date()
+        if day == today and retake:
+            self.rotation_schedule.take_snapshot()
         plan = self.describe_day_plan(day)
         if not quiet:
             self.announce(f"Generating the schedule for {day.strftime('%A %B %d')}. This takes a few seconds.")
@@ -21854,6 +22006,7 @@ class BroadcastingApp(QWidget):
             self.rotation.check_rotation_for_hour()
         RUN_LOG.write("SCHEDULE", text)
         self.announce(text)
+        self.check_schedule_change()
         self.refresh_schedule_views()
         return True
 
