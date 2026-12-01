@@ -17165,6 +17165,7 @@ class StationLauncher(QWidget):
                               ("Collapse All", self.collapse_all), ("Stop", self.stop_selected)):
             btn = QPushButton(text)
             btn.setStyleSheet(BUTTON_STYLE_CONSOLE)
+            btn.setAutoDefault(True)         # so Enter presses it as well as the Space bar
             btn.clicked.connect(handler)
             row.addWidget(btn)
         layout.addLayout(row)
@@ -17185,6 +17186,7 @@ class StationLauncher(QWidget):
                               ("Remove Selected", self.remove_selected)):
             btn = QPushButton(text)
             btn.setStyleSheet(BUTTON_STYLE_CONSOLE)
+            btn.setAutoDefault(True)
             btn.clicked.connect(handler)
             row2.addWidget(btn)
         layout.addLayout(row2)
@@ -17194,10 +17196,12 @@ class StationLauncher(QWidget):
         layout.addWidget(self.totals_label)
         off_btn = QPushButton("Turn Off Multiple Stations (applies the next time Vision Studio starts)")
         off_btn.setStyleSheet(BUTTON_STYLE_CONSOLE)
+        off_btn.setAutoDefault(True)
         off_btn.clicked.connect(self.turn_off_multi)
         layout.addWidget(off_btn)
         quit_btn = QPushButton("Quit Everything (stops every station)")
         quit_btn.setStyleSheet(BUTTON_STYLE_CONSOLE)
+        quit_btn.setAutoDefault(True)
         quit_btn.clicked.connect(self.quit_everything)
         layout.addWidget(quit_btn)
         self.setLayout(layout)
@@ -17226,12 +17230,24 @@ class StationLauncher(QWidget):
         return self.store.items[row] if 0 <= row < len(self.store.items) else None
 
     def on_row_changed(self, row):
+        self.sync_form()
+
+    def sync_form(self):
+        """Shows the selected station's name and automatic-start setting in the form below the list."""
         item = self.selected_item()
         if item is not None:
             self.name_edit.setText(item["name"])
             self.auto_check.blockSignals(True)
             self.auto_check.setChecked(bool(item.get("auto")))
             self.auto_check.blockSignals(False)
+
+    def warn(self, text):
+        """A problem the person must hear: it goes in the alert line and in a message box, which a screen reader reads."""
+        self.tell(text)
+        try:
+            QMessageBox.information(self, "Vision Studio - Stations", text)
+        except Exception:
+            pass
 
     def on_auto_toggled(self, on):
         item = self.selected_item()
@@ -17398,22 +17414,44 @@ class StationLauncher(QWidget):
 
     # --- adding and removing ---
     def add_station(self):
-        station_id, problem = self.store.add(self.name_edit.text())
+        name = self.name_edit.text().strip()
+        station_id, problem = self.store.add(name)
         if problem:
-            self.tell(problem)
+            if problem.startswith("A station with that name"):
+                problem = (f"A station named {name} is already in the list. Type a different name in the Station name box, "
+                           f"then press Add A Station.")
+            self.warn(problem)
+            self.name_edit.setFocus()
             return
         self.refresh_list()
-        self.tell(f"{self.name_edit.text().strip()} was added. Press Start, then Expand, and set it up in its Settings.")
+        index = next((n for n, i in enumerate(self.store.items) if i["id"] == station_id), -1)
+        if index >= 0:
+            self.list.blockSignals(True)
+            self.list.setCurrentRow(index)             # the new station is selected; the name box keeps what you typed
+            self.list.blockSignals(False)
+            self.auto_check.blockSignals(True)
+            self.auto_check.setChecked(False)
+            self.auto_check.blockSignals(False)
+        self.tell(f"{name} was added and is selected. Press Start, then Expand, and set it up in its Settings.")
         if len(self.store.items) > STATION_SOFT_LIMIT:
             self.tell(f"That makes {len(self.store.items)} stations. More than {STATION_SOFT_LIMIT} running at once may slow this PC.")
 
     def rename_selected(self):
         item = self.selected_item()
         if item is None:
+            self.warn("Select a station in the list first, then type its new name and press Rename Selected.")
             return
-        problem = self.store.rename(item["id"], self.name_edit.text())
-        self.tell(problem or "Renamed. The new name shows the next time that station starts.")
+        old = item["name"]
+        name = self.name_edit.text().strip()
+        problem = self.store.rename(item["id"], name)
+        if problem:
+            self.warn(problem)
+            return
         self.refresh_list()
+        if name == old:
+            self.tell(f"The name is still {name}. Type a different name first.")
+        else:
+            self.tell(f"{old} is now named {name}. A station that is running shows the new name the next time it starts.")
 
     def remove_selected(self):
         item = self.selected_item()
@@ -17429,6 +17467,7 @@ class StationLauncher(QWidget):
         problem = self.store.remove(item["id"])
         self.tell(problem or f"{item['name']} was removed from the list.")
         self.refresh_list()
+        self.sync_form()
 
     # --- status ---
     def poll(self):
@@ -17474,18 +17513,24 @@ class StationLauncher(QWidget):
         self.refresh_list()
 
     def refresh_list(self):
+        """Redraws the list (every few seconds, and after a change). It keeps the selected row and never touches the
+        Station name box, so a name you are typing is not replaced."""
         row = self.list.currentRow()
-        self.list.clear()
-        memory = cpu = 0.0
-        for item in self.store.items:
-            running = self.is_running(item["id"])
-            status = self.statuses.get(item["id"]) if running else None
-            self.list.addItem(format_station_line(item, status, running))
-            if status:
-                memory += float(status.get("memory_mb", 0))
-                cpu += float(status.get("cpu_percent", 0))
-        if self.list.count():
-            self.list.setCurrentRow(max(0, min(row, self.list.count() - 1)))
+        self.list.blockSignals(True)
+        try:
+            self.list.clear()
+            memory = cpu = 0.0
+            for item in self.store.items:
+                running = self.is_running(item["id"])
+                status = self.statuses.get(item["id"]) if running else None
+                self.list.addItem(format_station_line(item, status, running))
+                if status:
+                    memory += float(status.get("memory_mb", 0))
+                    cpu += float(status.get("cpu_percent", 0))
+            if self.list.count():
+                self.list.setCurrentRow(max(0, min(row, self.list.count() - 1)))
+        finally:
+            self.list.blockSignals(False)
         count = self.running_count()
         self.totals_label.setText(f"{count} station(s) running. Together they use about {memory:.0f} MB of memory and "
                                   f"{cpu:.0f}% of one processor core.")
