@@ -1457,7 +1457,7 @@ class MusicRotation:
     point at one folder of their own (category_ids is empty)."""
 
     def __init__(self, name, folder, recursive=True, auto=False, rotation_id=None, regular=True, mix=False,
-                 category_ids=None, breaks=None):
+                 category_ids=None, programming="standard"):
         self.id = rotation_id or uuid.uuid4().hex[:8]
         self.mix = mix              # the one rotation over the whole music folder: every folder feeds every hour
         self.regular = regular      # part of the everyday schedule; holiday music is not until you schedule it
@@ -1466,29 +1466,18 @@ class MusicRotation:
         self.recursive = recursive
         self.auto = auto  # created automatically from a subfolder of the music library
         self.category_ids = list(category_ids or [])
-        self.breaks = {k: v for k, v in (breaks or {}).items() if k in BREAK_KEYS and v}   # break -> its own category
+        self.programming = "holiday" if programming == "holiday" else "standard"
         self.owner = None           # the RotationLibrary that holds it (it knows the categories)
 
     def to_dict(self):
         return {"id": self.id, "name": self.name, "folder": self.folder,
                 "recursive": self.recursive, "auto": self.auto, "regular": self.regular, "mix": self.mix,
-                "category_ids": list(self.category_ids), "breaks": dict(self.breaks)}
-
-    def break_category(self, slot):
-        """The category this rotation uses for that break, or None when it uses the station folder."""
-        library = getattr(self.owner, "category_library", None)
-        category_id = self.breaks.get(slot)
-        if library is None or not category_id:
-            return None
-        category = library.find(category_id)
-        if category is not None and library.serves(category, slot):
-            return category
-        return None
+                "category_ids": list(self.category_ids), "programming": self.programming}
 
     def break_files(self, slot):
-        """The audio of this rotation's own category for that break; None when it uses the station folder."""
-        category = self.break_category(slot)
-        return list(scan_audio_files(category["folder"])) if category is not None else None
+        """The jingles of that break for this rotation (Standard or Holiday programming); None when no category has any."""
+        library = getattr(self.owner, "category_library", None)
+        return library.jingle_files(slot, self.programming) if library is not None else None
 
     @staticmethod
     def from_dict(data):
@@ -1496,7 +1485,7 @@ class MusicRotation:
                              bool(data.get("recursive", True)), bool(data.get("auto", False)),
                              data.get("id"), bool(data.get("regular", True)), bool(data.get("mix", False)),
                              data.get("category_ids") if isinstance(data.get("category_ids"), list) else None,
-                             data.get("breaks") if isinstance(data.get("breaks"), dict) else None)
+                             data.get("programming", "standard"))
 
     def uses_categories(self):
         return bool(self.category_ids)
@@ -1693,12 +1682,12 @@ class RotationLibrary:
         self._changed("categories")
         return True
 
-    def set_breaks(self, rotation_id, breaks):
-        """Chooses the category each break of a rotation uses (a break not listed uses the station folder)."""
+    def set_programming(self, rotation_id, programming):
+        """Standard or Holiday programming: where the breaks of a rotation come from."""
         rotation = self.find(rotation_id)
         if rotation is None:
             return False
-        rotation.breaks = {k: v for k, v in (breaks or {}).items() if k in BREAK_KEYS and v}
+        rotation.programming = "holiday" if programming == "holiday" else "standard"
         self._changed("breaks")
         return True
 
@@ -1706,10 +1695,6 @@ class RotationLibrary:
         """A category was removed: no rotation plays it any more. Returns the names of the rotations that changed."""
         names = []
         for rotation in self.rotations:
-            if category_id in rotation.breaks.values():
-                rotation.breaks = {k: v for k, v in rotation.breaks.items() if v != category_id}
-                if rotation.name not in names:
-                    names.append(rotation.name)
             if category_id in rotation.category_ids:
                 rotation.category_ids = [c for c in rotation.category_ids if c != category_id]
                 self.known_files.pop(rotation.id, None)
@@ -2119,10 +2104,16 @@ class RotationSchedule:
 # Categories and spot groups (jingles, sweepers, ads) feeding the sandwich
 # ---------------------------------------------------------------------------
 
-CATEGORY_TYPES = ("jingle", "sweeper", "ad", "music", "break")
+CATEGORY_TYPES = ("music", "top", "quarter_past", "half", "quarter_to", "ad", "holiday", "jingle", "sweeper")
+SLOT_TYPE = {":00": "top", ":15": "quarter_past", ":30": "half", ":45": "quarter_to", "ad": "ad"}   # break -> the category type
+CATEGORY_TYPE_LABELS = {"music": "Music", "top": "Top of the hour", "quarter_past": "Quarter past", "half": "Half past",
+                        "quarter_to": "Quarter to", "ad": "Commercials", "holiday": "Holiday programming",
+                        "jingle": "Jingles (older kind)", "sweeper": "Sweepers (older kind)"}
+JINGLE_BREAKS = (":00", ":15", ":30", ":45")
 BREAK_KEYS = (":00", ":15", ":30", ":45", "ad")        # the breaks of an hour; "ad" is the commercials
 BREAK_TITLES = {":00": "Top of the hour", ":15": "Quarter past", ":30": "Half past", ":45": "Quarter to",
                 "ad": "Commercials"}
+TYPE_SLOT_OF = {v: k for k, v in SLOT_TYPE.items()}
 BREAK_FOLDER_KEYS = {":00": ":00", ":15": ":15", ":30": ":30", ":45": ":45", "ad": "ad_break_folder"}   # the station folders
 AD_WORDS = {"ad", "ads", "advert", "adverts", "advertisement", "advertisements", "commercial",
             "commercials", "spot", "spots", "sponsor", "sponsors", "underwriting"}
@@ -2137,11 +2128,16 @@ def folder_words(folder_name):
     return {w.lower() for w in re.split(r"[^A-Za-z0-9]+", spaced) if w}
 
 
+HOLIDAY_WORDS = {"holiday", "holidays", "christmas", "xmas"}
+
+
 def guess_category_type(folder_name):
-    """Picks ad, sweeper or jingle from the folder's name. Defaults to jingle."""
+    """Picks ad, holiday programming, sweeper or jingle from the folder's name. Defaults to jingle."""
     words = folder_words(folder_name)
     if words & AD_WORDS:
         return "ad"
+    if words & HOLIDAY_WORDS and words & (SWEEPER_WORDS | JINGLE_WORDS):
+        return "holiday"
     if words & SWEEPER_WORDS:
         return "sweeper"
     return "jingle"
@@ -2161,6 +2157,27 @@ class CategoryLibrary:
             self.categories = json.loads(self.settings.value("categories_json", "[]"))
         except Exception:
             self.categories = []
+        self.convert_older_break_categories()
+
+    def convert_older_break_categories(self):
+        """The earlier 'breaks' kind (with ticked breaks) becomes one of the types in the combo box: one break
+        becomes that break's type, the four jingle breaks together become Holiday programming."""
+        changed = []
+        for category in self.categories:
+            if category.get("type") != "break":
+                continue
+            slots = [k for k in BREAK_KEYS if k in (category.get("slots") or [])]
+            if all(k in slots for k in JINGLE_BREAKS):
+                category["type"] = "holiday"
+            elif slots:
+                category["type"] = SLOT_TYPE[slots[0]]
+            else:
+                category["type"] = "jingle"
+            category.pop("slots", None)
+            changed.append(f"{category['name']} is now {CATEGORY_TYPE_LABELS[category['type']]}")
+        self.converted_notes = changed
+        if changed:
+            self.save()
 
     def save(self):
         try:
@@ -2179,35 +2196,43 @@ class CategoryLibrary:
                 return category
         return None
 
-    def add_category(self, folder, name=None, category_type=None, active=False, rotation_id=None, slots=None):
+    def add_category(self, folder, name=None, category_type=None, active=False, rotation_id=None):
         """New categories are listed but do not play anywhere until you switch them on or schedule them."""
         base = os.path.basename(os.path.normpath(folder))
         category = {"id": uuid.uuid4().hex[:8],
                     "name": name or pretty_folder_name(base),
                     "type": category_type or guess_category_type(base),
                     "folder": folder, "active": bool(active), "rotation_id": rotation_id}
-        if category["type"] == "break":
-            category["slots"] = [k for k in BREAK_KEYS if k in (slots or [])]
         self.categories.append(category)
         return category
 
+    def categories_of(self, kind):
+        return [c for c in self.categories if c.get("type") == kind]
+
     def slots_of(self, category):
-        """The breaks a category can serve in a rotation: a breaks category the ones it ticks, a commercials (ad)
-        category the commercials, and a jingles category the four jingle breaks."""
+        """The breaks a category serves automatically: a Top of the hour category the top of the hour and so on,
+        Commercials the commercials, and Holiday programming the four jingle breaks in a Holiday rotation."""
         kind = category.get("type")
-        if kind == "break":
-            return [k for k in BREAK_KEYS if k in (category.get("slots") or [])]
-        if kind == "ad":
-            return ["ad"]
-        if kind == "jingle":
-            return [":00", ":15", ":30", ":45"]
+        if kind in TYPE_SLOT_OF:
+            return [TYPE_SLOT_OF[kind]]
+        if kind == "holiday":
+            return list(JINGLE_BREAKS)
         return []
 
-    def serves(self, category, slot):
-        return slot in self.slots_of(category)
-
-    def categories_for_slot(self, slot):
-        return [c for c in self.categories if self.serves(c, slot)]
+    def jingle_files(self, slot, programming="standard"):
+        """The jingles of one break, from the categories of the right type: a Holiday rotation uses the Holiday
+        programming categories (when there are any), a Standard rotation the category type of that break. None when
+        there is no such category."""
+        kind = SLOT_TYPE.get(slot)
+        if kind is None or slot == "ad":
+            return None
+        if programming == "holiday" and self.categories_of("holiday"):
+            kind = "holiday"
+        files = []
+        for category in self.categories_of(kind):
+            files += scan_audio_files(category["folder"])
+        files = list(dict.fromkeys(files))
+        return files or None
 
     def audio_folders(self, folder):
         """The folders a category import covers: the folder itself if it holds audio, otherwise each subfolder that does."""
@@ -2239,12 +2264,10 @@ class CategoryLibrary:
             category["name"] = new_name.strip()
             self._changed()
 
-    def set_type(self, category_id, category_type, slots=None):
+    def set_type(self, category_id, category_type):
         category = self.find(category_id)
         if category and category_type in CATEGORY_TYPES:
             category["type"] = category_type
-            if category_type == "break":
-                category["slots"] = [k for k in BREAK_KEYS if k in (slots or category.get("slots") or [])]
             self._changed()
 
     def remove(self, category_id):
@@ -2326,11 +2349,11 @@ class CategoryLibrary:
     def describe(self, category):
         if category.get("type") == "music":
             return f"{category['name']} (music) - {category['folder']}"
-        if category.get("type") == "break":
-            served = ", ".join(BREAK_TITLES[k] for k in self.slots_of(category)) or "no break chosen"
-            return f"{category['name']} (breaks: {served}) - {category['folder']}"
+        label = CATEGORY_TYPE_LABELS.get(category.get("type"), category.get("type", ""))
+        if category.get("type") in ("top", "quarter_past", "half", "quarter_to", "holiday"):
+            return f"{category['name']} ({label}) - {category['folder']}"
         state = "in the regular schedule" if self.is_active(category) else "not in the regular schedule"
-        return f"{category['name']} ({category['type']}, {state}) - {category['folder']}"
+        return f"{category['name']} ({label}, {state}) - {category['folder']}"
 
 
 # ---------------------------------------------------------------------------
@@ -6129,8 +6152,7 @@ class SequencePlayer:
         self.slot = ""
         self.on_changed = None        # on_changed(): the queue list and tree redraw
         self.event_provider = None    # callable returning the running dated schedule (or None)
-        self.own_jingles = None       # the rotation on the air's own category for this break (None: station folder)
-        self.own_ads = None           # ... and for the commercials
+        self.own_jingles = None       # the jingles of the rotation on the air for this break (None: the older categories)
         self.deck_names = ("C", "D")  # the break items alternate between these two decks on screen
         self.gap_timer = QTimer()
         self.gap_timer.setSingleShot(True)
@@ -6194,18 +6216,16 @@ class SequencePlayer:
         different file from the first when more than one exists.
         """
         self.queue = []
-        own_jingles = list(getattr(self, "own_jingles", None) or [])    # the rotation on the air has its own category
-        own_ads = list(getattr(self, "own_ads", None) or [])            # for this break and/or the commercials
-        jingles = list(own_jingles) if own_jingles else scan_audio_files(jingle_folder)
+        # The jingles of this break come from the categories of the rotation on the air (Top of the hour, Quarter past,
+        # Half past or Quarter to for Standard programming, Holiday programming for a Holiday rotation). Only when
+        # there is none do the older jingle and sweeper categories you switched on play.
+        own_jingles = list(getattr(self, "own_jingles", None) or [])
+        jingles = list(own_jingles)
         ads_from_categories = []
         if self.category_library is not None and self.category_library.categories:
-            # Categories you switched on feed the break: jingles and sweepers around the ad. A rotation's own
-            # category for a break plays alone: the station's jingle categories are not mixed into it.
             if not own_jingles:
-                jingles = list(dict.fromkeys(
-                    jingles + self.category_library.files_for_types(("jingle", "sweeper"))))
-            if not own_ads:
-                ads_from_categories = self.category_library.files_for_types(("ad",))
+                jingles = list(dict.fromkeys(self.category_library.files_for_types(("jingle", "sweeper"))))
+            ads_from_categories = self.category_library.files_for_types(("ad",))
         event = None
         try:
             event = self.event_provider() if self.event_provider else None
@@ -6218,18 +6238,18 @@ class SequencePlayer:
             if event_jingles:
                 jingles = event_jingles
                 self.on_status(f"Using the jingles of the {event.get('name', 'dated')} schedule.")
-            if event.get("ad_category_id") and not own_ads:
-                own_ads = self.category_library.files_for_category(event["ad_category_id"])
-                if own_ads:
-                    override_ads = own_ads
+            if event.get("ad_category_id"):
+                event_ads = self.category_library.files_for_category(event["ad_category_id"])
+                if event_ads:
+                    override_ads = event_ads
         if sequence == "simple":
             if jingles:
                 self.queue.append(random.choice(jingles))
             return
         if sequence == "ids":
             # a commercial-free hour: the station IDs only (jingle, sweeper, jingle), never an ad
-            ids = list(own_jingles) if own_jingles else list(dict.fromkeys(scan_audio_files(jingle_folder) + (
-                self.category_library.files_for_types(("jingle",)) if self.category_library is not None else [])))
+            ids = list(own_jingles) if own_jingles else list(dict.fromkeys(
+                self.category_library.files_for_types(("jingle",)) if self.category_library is not None else []))
             sweepers = list(dict.fromkeys(self.category_library.files_for_types(("sweeper",)) if self.category_library is not None else []))
             ids = [j for j in ids if j not in sweepers] or ids
             if ids and sweepers:
@@ -6244,12 +6264,9 @@ class SequencePlayer:
                 self.queue = [random.choice(sweepers)]
             return
 
-        ads = list(dict.fromkeys(scan_audio_files(self.settings.value("ad_break_folder", ""))
-                                 + ads_from_categories))
+        ads = list(dict.fromkeys(ads_from_categories))
         if override_ads:
             ads = override_ads
-        if own_ads:
-            ads = own_ads
         if ads and jingles:
             first = random.choice(jingles)
             others = [j for j in jingles if j != first]
@@ -10081,21 +10098,76 @@ class QueueList(QListWidget):
             self.setCurrentRow(max(0, min(row, self.count() - 1)))
 
 
-SANDWICH_SLOTS = ((":00", "Top of the hour"), (":15", "Quarter past"), (":30", "Half past"),
-                  (":45", "Quarter to"), ("ad_break_folder", "Commercials"))
+def confirm_delete(parent, text):
+    """The 'are you sure' question the Delete key asks before it removes something."""
+    try:
+        return QMessageBox.question(parent, "Remove", text) == QMessageBox.StandardButton.Yes
+    except Exception:
+        return False
 
 
-def sandwich_lines(settings):
-    """The break folders every rotation uses (set on the Jingles & Scheduler page): where each one points."""
-    lines = []
-    for key, title in SANDWICH_SLOTS:
-        folder = str(settings.value(key, "") or "")
-        lines.append(f"{title}: {folder if folder else 'no folder chosen'}")
-    return lines
+class YesNoCombo(QComboBox):
+    """A two-choice combo box that stands in for a check box: screen readers handle it better. It keeps the check box
+    calls (isChecked, setChecked, toggled) so the rest of the code did not change."""
+    toggled = pyqtSignal(bool)
+
+    def __init__(self, false_text, true_text, checked=False, true_first=False):
+        super().__init__()
+        pairs = [(true_text, True), (false_text, False)] if true_first else [(false_text, False), (true_text, True)]
+        for text, value in pairs:
+            self.addItem(text, value)
+        self.setChecked(checked)
+        self.currentIndexChanged.connect(lambda _i: self.toggled.emit(self.isChecked()))
+
+    def isChecked(self):
+        return bool(self.currentData())
+
+    def setChecked(self, on):
+        self.setCurrentIndex(max(0, self.findData(bool(on))))
+
+
+class ActionList(QListWidget):
+    """A list where Enter (or a double click) opens the selected item to edit it and the Delete key removes it. The
+    program-wide Delete shortcut is kept off these lists so the key reaches them. With enter_edits False, Enter keeps
+    its usual meaning and only Delete is added."""
+    edit_requested = pyqtSignal()
+    delete_requested = pyqtSignal()
+
+    def __init__(self, enter_edits=True):
+        super().__init__()
+        self.enter_edits = enter_edits
+        if enter_edits:
+            self.itemDoubleClicked.connect(lambda _item: self.edit_requested.emit())
+
+    @staticmethod
+    def _plain(event):
+        return not (event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier))
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if self._plain(event) and self.enter_edits and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if self.currentRow() >= 0:
+                self.edit_requested.emit()
+            event.accept()
+            return
+        if self._plain(event) and key == Qt.Key.Key_Delete:
+            if self.currentRow() >= 0:
+                self.delete_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def event(self, e):
+        if e.type() == QEvent.Type.ShortcutOverride and self._plain(e):
+            keys = [Qt.Key.Key_Delete] + ([Qt.Key.Key_Return, Qt.Key.Key_Enter] if self.enter_edits else [])
+            if e.key() in keys:
+                e.accept()
+                return True
+        return super().event(e)
 
 
 class RotationDialog(QDialog):
-    """A rotation: its name and the music categories it plays. The breaks come from the station folders."""
+    """A rotation: its name, the music categories it plays, and whether its breaks are Standard or Holiday programming."""
 
     def __init__(self, app, rotation=None):
         super().__init__(app)
@@ -10109,41 +10181,30 @@ class RotationDialog(QDialog):
         self.name_edit.setAccessibleName("Rotation name")
         form.addRow("Name:", self.name_edit)
         layout.addLayout(form)
-        layout.addWidget(QLabel("Music categories this rotation plays. Tick one or more; with several, they take turns:"))
-        self.category_list = QListWidget()
-        self.category_list.setAccessibleName("Music categories. Press Space to tick or untick.")
-        chosen = set(rotation.category_ids) if rotation is not None else set()
-        for category in app.category_library.music_categories():
-            item = QListWidgetItem(f"{category['name']} - {category['folder']}")
-            item.setData(Qt.ItemDataRole.UserRole, category["id"])
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if category["id"] in chosen else Qt.CheckState.Unchecked)
-            self.category_list.addItem(item)
-        layout.addWidget(self.category_list)
+        layout.addWidget(QLabel("Music categories this rotation plays. Pick one in the first box; press Add Another Music "
+                                "Category for more. With several, they take turns. Choose None to drop one."))
+        self.music_box = QVBoxLayout()
+        layout.addLayout(self.music_box)
+        self.music_combos = []
+        for category_id in (list(rotation.category_ids) if rotation is not None else []) or [None]:
+            self.add_music_combo(category_id)
+        add_more = QPushButton("Add Another Music Category")
+        add_more.clicked.connect(lambda _c=False: self.add_music_combo(None, focus=True))
+        layout.addWidget(add_more)
         if not app.category_library.music_categories():
             layout.addWidget(QLabel("There are no music categories yet. Close this, open the Categories page, "
-                                    "choose New Category, name it, pick its folder and type Music, and save."))
-        breaks = QLabel("The breaks of every hour, in order. Each one plays your station folder (set on the Jingles and "
-                        "Scheduler page) unless you pick a category for it, for example holiday jingles:")
-        breaks.setWordWrap(True)
-        breaks.setAccessibleName("Breaks of this rotation")
-        breaks.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        layout.addWidget(breaks)
-        break_form = QFormLayout()
-        self.break_combos = {}
-        chosen_breaks = dict(rotation.breaks) if rotation is not None else {}
-        for slot in BREAK_KEYS:
-            combo = QComboBox()
-            combo.setAccessibleName(f"{BREAK_TITLES[slot]} break")
-            station = str(app.settings.value(BREAK_FOLDER_KEYS[slot], "") or "")
-            combo.addItem(f"Station folder ({station if station else 'no folder chosen'})", None)
-            for category in app.category_library.categories_for_slot(slot):
-                combo.addItem(f"{category['name']} - {category['folder']}", category["id"])
-            index = combo.findData(chosen_breaks.get(slot))
-            combo.setCurrentIndex(max(0, index))
-            self.break_combos[slot] = combo
-            break_form.addRow(f"{BREAK_TITLES[slot]}:", combo)
-        layout.addLayout(break_form)
+                                    "choose New Category, name it, pick its folder and the type Music, and save."))
+        programming_form = QFormLayout()
+        self.programming_combo = QComboBox()
+        self.programming_combo.setAccessibleName("Programming of this rotation")
+        self.programming_combo.addItem("Standard programming: the breaks come from your Top of the hour, Quarter past, "
+                                       "Half past, Quarter to and Commercials categories", "standard")
+        self.programming_combo.addItem("Holiday programming: the four jingle breaks come from your Holiday programming "
+                                       "category; commercials stay the same", "holiday")
+        if rotation is not None:
+            self.programming_combo.setCurrentIndex(max(0, self.programming_combo.findData(rotation.programming)))
+        programming_form.addRow("Programming:", self.programming_combo)
+        layout.addLayout(programming_form)
         self.error_label = QLabel("")
         self.error_label.setWordWrap(True)
         self.error_label.setAccessibleName("Problems")
@@ -10159,16 +10220,27 @@ class RotationDialog(QDialog):
         layout.addLayout(buttons)
         self.setLayout(layout)
 
+    def add_music_combo(self, selected=None, focus=False):
+        combo = QComboBox()
+        combo.setAccessibleName(f"Music category {len(self.music_combos) + 1}")
+        combo.addItem("None", None)
+        for category in self.app.category_library.music_categories():
+            combo.addItem(f"{category['name']} - {category['folder']}", category["id"])
+        combo.setCurrentIndex(max(0, combo.findData(selected)))
+        self.music_combos.append(combo)
+        self.music_box.addWidget(combo)
+        if focus:
+            combo.setFocus()
+
     def chosen_ids(self):
         ids = []
-        for row in range(self.category_list.count()):
-            item = self.category_list.item(row)
-            if item.checkState() == Qt.CheckState.Checked:
-                ids.append(item.data(Qt.ItemDataRole.UserRole))
+        for combo in self.music_combos:
+            if combo.currentData() and combo.currentData() not in ids:
+                ids.append(combo.currentData())
         return ids
 
-    def chosen_breaks(self):
-        return {slot: combo.currentData() for slot, combo in self.break_combos.items() if combo.currentData()}
+    def chosen_programming(self):
+        return self.programming_combo.currentData()
 
     def show_error(self, text):
         self.error_label.setText(text)
@@ -10180,46 +10252,15 @@ class RotationDialog(QDialog):
             self.show_error("Give the rotation a name.")
             return
         if not self.chosen_ids():
-            self.show_error("Tick at least one music category.")
+            self.show_error("Pick at least one music category.")
             return
         self.accept()
-
-
-class BreakSlotsDialog(QDialog):
-    """Which breaks a breaks category is for."""
-
-    def __init__(self, parent, current=()):
-        super().__init__(parent)
-        self.setWindowTitle("Which breaks is this folder for?")
-        self.setModal(True)
-        layout = QVBoxLayout()
-        layout.addWidget(QLabel("Tick every break this folder is for. A rotation can then pick it for those breaks."))
-        self.checks = {}
-        for slot in BREAK_KEYS:
-            check = QCheckBox(BREAK_TITLES[slot])
-            check.setChecked(slot in current)
-            layout.addWidget(check)
-            self.checks[slot] = check
-        buttons = QHBoxLayout()
-        ok = QPushButton("OK")
-        ok.setDefault(True)
-        ok.clicked.connect(self.accept)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(self.reject)
-        buttons.addWidget(ok)
-        buttons.addWidget(cancel)
-        layout.addLayout(buttons)
-        self.setLayout(layout)
-
-    def slots(self):
-        return [slot for slot, check in self.checks.items() if check.isChecked()]
 
 
 class CategoryDialog(QDialog):
     """A category: a title, a folder and what is in it. Save, and it is ready to use."""
 
-    TYPES = (("Music", "music"), ("Breaks: top of the hour, quarter past, half past, quarter to, commercials (tick which)", "break"),
-             ("Jingles", "jingle"), ("Sweepers", "sweeper"), ("Ads (commercials)", "ad"))
+    TYPES = tuple((CATEGORY_TYPE_LABELS[k], k) for k in CATEGORY_TYPES)
 
     def __init__(self, app, category=None):
         super().__init__(app)
@@ -10239,15 +10280,6 @@ class CategoryDialog(QDialog):
         if category:
             self.type_combo.setCurrentIndex(max(0, self.type_combo.findData(category["type"])))
         form.addRow("This category is:", self.type_combo)
-        self.slot_checks = {}
-        for slot in BREAK_KEYS:
-            check = QCheckBox(f"This folder is for the {BREAK_TITLES[slot].lower()}")
-            check.setAccessibleName(f"{BREAK_TITLES[slot]} (when this category is a break)")
-            if category and category.get("type") == "break":
-                check.setChecked(slot in (category.get("slots") or []))
-            self.slot_checks[slot] = check
-            form.addRow(check)
-        self.type_combo.currentIndexChanged.connect(self.sync_slots)
         self.folder_edit = QLineEdit(category["folder"] if category else "")
         self.folder_edit.setAccessibleName("Folder of this category")
         form.addRow("Folder:", self.folder_edit)
@@ -10269,16 +10301,6 @@ class CategoryDialog(QDialog):
         buttons.addWidget(cancel)
         layout.addLayout(buttons)
         self.setLayout(layout)
-        self.sync_slots()
-
-    def sync_slots(self, _index=None):
-        """The break ticks matter only when the category is a breaks category."""
-        on = self.type_combo.currentData() == "break"
-        for check in self.slot_checks.values():
-            check.setEnabled(on)
-
-    def slots(self):
-        return [slot for slot, check in self.slot_checks.items() if check.isChecked()]
 
     def browse(self):
         folder = QFileDialog.getExistingDirectory(self, "Choose the folder", self.folder_edit.text())
@@ -10289,7 +10311,7 @@ class CategoryDialog(QDialog):
             if self.category is None:
                 guess = guess_category_type(os.path.basename(os.path.normpath(folder)))
                 words = folder_words(os.path.basename(os.path.normpath(folder)))
-                if words & (AD_WORDS | SWEEPER_WORDS | JINGLE_WORDS):
+                if words & (AD_WORDS | SWEEPER_WORDS | JINGLE_WORDS | HOLIDAY_WORDS):
                     self.type_combo.setCurrentIndex(max(0, self.type_combo.findData(guess)))
 
     def values(self):
@@ -10305,10 +10327,6 @@ class CategoryDialog(QDialog):
         if not name:
             self.show_error("Give the category a title.")
             return
-        if kind == "break" and not self.slots():
-            self.show_error("Tick at least one break this folder is for: top of the hour, quarter past, half past, "
-                            "quarter to or commercials.")
-            return
         if not folder or not os.path.isdir(folder):
             self.show_error("Choose a folder that exists.")
             return
@@ -10322,14 +10340,16 @@ class RotationsTab(QWidget):
         layout = QVBoxLayout()
         info = QLabel("Rotations: a rotation is the music of one or more music categories. The breaks (top of the hour, "
                       "quarter past, half past, quarter to and commercials) are placed in it automatically from your "
-                      "station folders. Make a rotation, give it a name and tick its music categories. Then put it "
-                      "in a schedule on the Schedule page. Nothing is built for you.")
+                      "categories: choose Standard programming, or Holiday programming for a holiday rotation. Make a "
+                      "rotation, give it a name and pick its music categories. Then put it in a schedule on the Schedule "
+                      "page. Press Enter on a rotation to change it, or Delete to remove it. Nothing is built for you.")
         info.setWordWrap(True)
         info.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         layout.addWidget(info)
-        self.list = QListWidget()
+        self.list = ActionList()
         self.list.setAccessibleName("Rotations list")
-        self.list.itemActivated.connect(lambda _item: self.edit_selected())
+        self.list.edit_requested.connect(self.edit_selected)
+        self.list.delete_requested.connect(self.remove_selected)
         layout.addWidget(self.list)
         for text, handler in (("New Rotation (Ctrl+N)", self.new_rotation),
                               ("Edit Name And Categories Of Selected (Enter)", self.edit_selected),
@@ -10366,7 +10386,7 @@ class RotationsTab(QWidget):
         dialog = RotationDialog(self.app)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        self.app.create_rotation(dialog.name_edit.text().strip(), dialog.chosen_ids(), dialog.chosen_breaks())
+        self.app.create_rotation(dialog.name_edit.text().strip(), dialog.chosen_ids(), dialog.chosen_programming())
 
     def edit_selected(self):
         rotation = self.selected()
@@ -10375,7 +10395,7 @@ class RotationsTab(QWidget):
         dialog = RotationDialog(self.app, rotation)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        self.app.update_rotation(rotation, dialog.name_edit.text().strip(), dialog.chosen_ids(), dialog.chosen_breaks())
+        self.app.update_rotation(rotation, dialog.name_edit.text().strip(), dialog.chosen_ids(), dialog.chosen_programming())
 
     def remove_selected(self):
         rotation = self.selected()
@@ -10466,32 +10486,34 @@ class ScheduleTab(QWidget):
 
 
 class CategoriesTab(QWidget):
-    TYPE_CHOICES = (("Music (a rotation plays it)", "music"), ("Breaks (top of the hour, quarter past, half past, "
-                    "quarter to: you tick which)", "break"), ("Jingles", "jingle"), ("Sweepers", "sweeper"),
-                    ("Ads (commercials)", "ad"))
+    TYPE_CHOICES = tuple((CATEGORY_TYPE_LABELS[k], k) for k in CATEGORY_TYPES)
 
     def __init__(self, app):
         super().__init__()
         self.app = app
         layout = QVBoxLayout()
-        info = QLabel("Categories: choose New Category, give it a title, point it at a folder, say what is in it (music, "
-                      "a break such as the top of the hour or the commercials, jingles, sweepers or ads) and save. A "
-                      "music category plays once a rotation uses it: make the rotation on the Rotations page, where "
-                      "you also pick the category for each break. Change a category's folder and the new music starts "
-                      "at midnight, or when you press Take Over Now.")
+        info = QLabel("Categories: choose New Category, give it a title, point it at a folder, say what it is in the "
+                      "combo box (Music, Top of the hour, Quarter past, Half past, Quarter to, Commercials or Holiday "
+                      "programming) and save. A music category plays once a rotation uses it: make the rotation on the "
+                      "Rotations page. The breaks are filled in from these categories automatically. Press Enter on a "
+                      "category to change it, or Delete to remove it. A new folder's music starts at midnight, or when "
+                      "you press Take Over Now.")
         info.setWordWrap(True)
         info.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         layout.addWidget(info)
-        self.list = QListWidget()
+        self.list = ActionList()
         self.list.setAccessibleName("Categories list")
+        self.list.edit_requested.connect(self.edit_selected)
+        self.list.delete_requested.connect(self.remove_selected)
         layout.addWidget(self.list)
         for text, handler in (("New Category (Ctrl+N)", self.new_category),
+                              ("Edit Selected (Enter)", self.edit_selected),
                               ("Import Several Category Folders At Once", self.import_folder),
                               ("Change Folder of Selected", self.change_folder),
                               ("Switch Selected On Or Off In The Regular Schedule", self.toggle_active),
                               ("Rename Selected", self.rename_selected),
-                              ("Change Type of Selected", self.change_type),
-                              ("Remove Selected", self.remove_selected)):
+                              ("Change Type of Selected", self.edit_selected),
+                              ("Remove Selected (Delete)", self.remove_selected)):
             btn = QPushButton(text)
             btn.setStyleSheet(BUTTON_STYLE_CONSOLE)
             btn.clicked.connect(handler)
@@ -10517,7 +10539,26 @@ class CategoriesTab(QWidget):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         name, kind, folder = dialog.values()
-        self.app.create_category(name, kind, folder, dialog.slots() if kind == "break" else None)
+        self.app.create_category(name, kind, folder)
+
+    def edit_selected(self):
+        """Enter on a category: opens it to change its title, type and folder."""
+        category = self.selected()
+        if category is None:
+            return
+        dialog = CategoryDialog(self.app, category)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        name, kind, folder = dialog.values()
+        if category.get("type") == "music" and kind != "music":
+            users = [r.name for r in self.app.rotation_library.rotations_using(category["id"])]
+            if users:
+                answer = QMessageBox.question(self, "Change category type",
+                                              f"{category['name']} is the music of the rotation {', '.join(users)}. "
+                                              "If it stops being music, that rotation no longer plays it. Change it?")
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+        self.app.update_category(category, name, kind, folder)
 
     def import_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Import a category folder")
@@ -10525,7 +10566,7 @@ class CategoriesTab(QWidget):
             return
         guess = guess_category_type(os.path.basename(os.path.normpath(folder)))
         labels = [label for label, _value in self.TYPE_CHOICES]
-        default_index = next((i for i, (_l, v) in enumerate(self.TYPE_CHOICES) if v == guess), 1)
+        default_index = next((i for i, (_l, v) in enumerate(self.TYPE_CHOICES) if v == guess), 0)
         choice, ok = QInputDialog.getItem(self, "What is in this folder?", "Type:", labels, default_index, False)
         if not ok:
             return
@@ -10534,9 +10575,9 @@ class CategoriesTab(QWidget):
         if not added:
             self.app.update_status("No audio files found in that folder, so no category was made.")
             return
-        names = ", ".join(f"{c['name']} ({c['type']})" for c in added)
+        names = ", ".join(f"{c['name']} ({CATEGORY_TYPE_LABELS.get(c['type'], c['type'])})" for c in added)
         extra = " Make a rotation from it on the Rotations page; nothing plays until a schedule uses that rotation." \
-            if kind == "music" else " It stays off the air until you switch it on or use it in a dated schedule."
+            if kind == "music" else " The breaks use it automatically from the next break."
         self.app.announce(f"Imported {names}.{extra}")
 
     def change_folder(self):
@@ -10554,8 +10595,9 @@ class CategoriesTab(QWidget):
         if category.get("type") == "music":
             self.app.announce("A music category plays in every rotation that lists it. Change that on the Rotations page.")
             return
-        if category.get("type") == "break":
-            self.app.announce("A breaks category plays in the rotations that pick it for a break. Change that on the Rotations page.")
+        if category.get("type") in ("top", "quarter_past", "half", "quarter_to", "holiday"):
+            self.app.announce("This category plays automatically in the rotations it belongs to: Standard rotations use "
+                              "the break types and Holiday rotations use Holiday programming. Press Delete to remove it.")
             return
         self.app.set_category_active(category, not self.app.category_library.is_active(category))
 
@@ -10566,28 +10608,6 @@ class CategoriesTab(QWidget):
         name, ok = QInputDialog.getText(self, "Rename category", "New name:", text=category["name"])
         if ok:
             self.app.category_library.rename(category["id"], name)
-
-    def change_type(self):
-        category = self.selected()
-        if category is None:
-            return
-        types = [t for t in CATEGORY_TYPES if t != "music"]
-        if category["type"] == "music":
-            self.app.announce("A music category stays music. Remove it and import it again to change that.")
-            return
-        choice, ok = QInputDialog.getItem(self, "Category type", "Type:", types,
-                                          types.index(category["type"]) if category["type"] in types else 0, False)
-        if ok:
-            slots = None
-            if choice == "break":
-                dialog = BreakSlotsDialog(self, self.app.category_library.slots_of(category))
-                if dialog.exec() != QDialog.DialogCode.Accepted:
-                    return
-                slots = dialog.slots()
-                if not slots:
-                    self.app.announce("Tick at least one break, so the type was not changed.")
-                    return
-            self.app.category_library.set_type(category["id"], choice, slots)
 
     def remove_selected(self):
         category = self.selected()
@@ -10881,88 +10901,120 @@ def break_window_seconds(settings):
 # First-run setup wizard: point VisionStudio at every folder before anything starts
 # ---------------------------------------------------------------------------
 
-WIZARD_STEPS = [
-    ("music_library_folder", "Music folder",
-     "Choose the folder that holds your music. It is saved as the music category Music library. "
-     "Nothing is built for you: make a rotation from it on the Rotations page, then put the rotation in a schedule."),
-    (":00", "Top of the hour",
-     "Choose the folder of top of the hour jingles and legal station identification. "
-     "They play at the start of every hour."),
-    (":15", "Quarter past jingles",
-     "Choose the folder of jingles that play at quarter past the hour."),
-    (":30", "Station identifications (half past)",
-     "Choose the folder of station identifications that play at half past the hour."),
-    (":45", "Quarter to jingles",
-     "Choose the folder of jingles that play at quarter to the hour."),
-    ("ad_break_folder", "Commercials",
-     "Choose the folder of commercials. They play between two jingles in the scheduled breaks."),
-]
-
-
 FOLDER_SETTINGS = [
-    ("music_library_folder", "Music library"),
-    (":00", "Top of the hour jingles"),
-    (":15", "Quarter past jingles"),
-    (":30", "Station identifications (half past)"),
-    (":45", "Quarter to jingles"),
-    ("ad_break_folder", "Commercials"),
     ("playlist_output_folder", "Playlist"),
 ]
 
 
 class SetupIntroPage(QWizardPage):
-    def __init__(self):
+    def __init__(self, existing_lines=()):
         super().__init__()
         self.setTitle("Welcome to Vision Studio setup")
-        label = QLabel("This short setup asks where your music, jingles, station identifications and "
-                       "commercials live. Nothing starts playing until you choose Start Rotation yourself. "
-                       "Every step can be skipped by leaving the folder blank, and you can run this setup "
-                       "again any time from the Settings tab.")
+        text = ("This short setup builds your categories. For each one you give a name, choose its folder and say what it "
+                "is in a combo box: Music, Top of the hour, Quarter past, Half past, Quarter to, Commercials or Holiday "
+                "programming. The breaks of every hour are filled in from these categories. Nothing starts playing until "
+                "you choose Start Rotation yourself. You can skip this step, and run this setup again any time from the "
+                "Settings tab to add more.")
+        if existing_lines:
+            text += " Categories you already have: " + "; ".join(existing_lines) + "."
+        label = QLabel(text)
         label.setWordWrap(True)
+        label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         layout = QVBoxLayout()
         layout.addWidget(label)
         self.setLayout(layout)
 
 
-class SetupFolderPage(QWizardPage):
-    def __init__(self, key, title, description, initial=""):
+class SetupCategoryPage(QWizardPage):
+    """One page used again and again: the name, folder and type of a category. Name, folder and type are all required."""
+
+    def __init__(self):
         super().__init__()
-        self.key = key
-        self.setTitle(title)
+        self.setTitle("Add your categories")
+        self.added = []
         layout = QVBoxLayout()
-        text = QLabel(description + " Leave it blank to skip this step.")
-        text.setWordWrap(True)
-        layout.addWidget(text)
-        self.edit = QLineEdit(initial)
-        self.edit.setAccessibleName(f"{title} folder path")
-        self.edit.textChanged.connect(lambda _t: self.completeChanged.emit())
-        layout.addWidget(self.edit)
-        browse = QPushButton(f"Browse for {title} Folder")
+        form = QFormLayout()
+        self.name_edit = QLineEdit()
+        self.name_edit.setAccessibleName("Category name")
+        form.addRow("Name:", self.name_edit)
+        self.folder_edit = QLineEdit()
+        self.folder_edit.setAccessibleName("Category folder path")
+        form.addRow("Folder:", self.folder_edit)
+        self.type_combo = QComboBox()
+        self.type_combo.setAccessibleName("What this category is")
+        self.type_combo.addItem("Choose what this is", None)
+        for kind in CATEGORY_TYPES:
+            if kind not in ("jingle", "sweeper"):
+                self.type_combo.addItem(CATEGORY_TYPE_LABELS[kind], kind)
+        form.addRow("This category is:", self.type_combo)
+        layout.addLayout(form)
+        browse = QPushButton("Browse For The Folder")
         browse.clicked.connect(self.browse)
         layout.addWidget(browse)
-        self.note = QLabel("")
+        add = QPushButton("Save This Category And Add Another")
+        add.clicked.connect(self.add_clicked)
+        layout.addWidget(add)
+        self.note = QLabel("Leave all three blank and choose Next to skip.")
         self.note.setWordWrap(True)
+        self.note.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.note.setAccessibleName("Setup message")
         layout.addWidget(self.note)
+        layout.addWidget(QLabel("Added in this setup:"))
+        self.added_list = QListWidget()
+        self.added_list.setAccessibleName("Categories added in this setup")
+        self.added_list.setMaximumHeight(140)
+        layout.addWidget(self.added_list)
         self.setLayout(layout)
 
     def browse(self):
-        folder = QFileDialog.getExistingDirectory(self, f"Choose the {self.title()} folder", self.edit.text())
+        folder = QFileDialog.getExistingDirectory(self, "Choose the category folder", self.folder_edit.text())
         if folder:
-            self.edit.setText(folder)
+            self.folder_edit.setText(folder)
+            if not self.name_edit.text().strip():
+                self.name_edit.setText(pretty_folder_name(os.path.basename(os.path.normpath(folder))))
+            guess = guess_category_type(os.path.basename(os.path.normpath(folder)))
+            words = folder_words(os.path.basename(os.path.normpath(folder)))
+            if self.type_combo.currentData() is None and words & (AD_WORDS | HOLIDAY_WORDS):
+                self.type_combo.setCurrentIndex(max(0, self.type_combo.findData(guess)))
 
-    def path(self):
-        return self.edit.text().strip()
+    def problem(self):
+        """What is missing from the three fields, or '' when they are complete; None when all three are blank."""
+        name = self.name_edit.text().strip()
+        folder = self.folder_edit.text().strip()
+        kind = self.type_combo.currentData()
+        if not name and not folder and kind is None:
+            return None
+        if not name:
+            return "Give the category a name."
+        if not folder or not os.path.isdir(folder):
+            return "Choose a folder that exists."
+        if kind is None:
+            return "Choose what this category is in the combo box."
+        return ""
 
-    def isComplete(self):
-        path = self.path()
-        ok = (not path) or os.path.isdir(path)
-        if not path:
-            self.note.setText("")
-        elif ok:
-            self.note.setText(f"{len(scan_audio_files(path))} audio files found, including subfolders.")
-        else:
-            self.note.setText("That folder does not exist. Choose another or clear the box.")
-        return ok
+    def add_clicked(self):
+        why = self.problem()
+        if why is None:
+            self.note.setText("Nothing to save: fill in the name, folder and type first.")
+            return False
+        if why:
+            self.note.setText(why)
+            return False
+        name, folder, kind = self.name_edit.text().strip(), self.folder_edit.text().strip(), self.type_combo.currentData()
+        self.added.append({"name": name, "folder": folder, "kind": kind})
+        self.added_list.addItem(f"{name}: {CATEGORY_TYPE_LABELS[kind]}, {len(scan_audio_files(folder))} files, {folder}")
+        self.note.setText(f"Saved {name} as {CATEGORY_TYPE_LABELS[kind]}. Add another, or choose Next.")
+        self.name_edit.clear()
+        self.folder_edit.clear()
+        self.type_combo.setCurrentIndex(0)
+        self.name_edit.setFocus()
+        return True
+
+    def validatePage(self):
+        why = self.problem()
+        if why is None:
+            return True                      # skipped, or finished with what was already saved
+        return self.add_clicked()            # filled in but not saved yet: save it, or say what is missing
 
 
 class SetupFinishPage(QWizardPage):
@@ -10973,35 +11025,37 @@ class SetupFinishPage(QWizardPage):
         self.setTitle("Ready to finish")
         self.label = QLabel("")
         self.label.setWordWrap(True)
+        self.label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         layout = QVBoxLayout()
         layout.addWidget(self.label)
         self.setLayout(layout)
 
     def initializePage(self):
         lines = []
-        for key, title, _d in WIZARD_STEPS:
-            path = self.owner.results().get(key, "")
-            lines.append(f"{title}: {path if path else 'not set'}")
+        added = self.owner.results()
+        for item in added:
+            lines.append(f"{item['name']}: {CATEGORY_TYPE_LABELS[item['kind']]}, {item['folder']}")
+        if not lines:
+            lines.append("No categories were added in this setup.")
         lines.append(f"Playlists will be saved in: {self.playlist_folder}")
         lines.append("Choose Finish to save these choices. Nothing starts until you press Start Rotation.")
-        self.label.setText("\n".join(lines))
+        text = "\n".join(lines)
+        self.label.setText(text)
+        self.label.setAccessibleName(text)
 
 
 class SetupWizard(QWizard):
-    def __init__(self, parent, current, playlist_folder):
+    def __init__(self, parent, existing_lines, playlist_folder):
         super().__init__(parent)
         self.setWindowTitle("Vision Studio Setup")
         self.setWizardStyle(QWizard.WizardStyle.ModernStyle)
-        self.addPage(SetupIntroPage())
-        self.folder_pages = []
-        for key, title, description in WIZARD_STEPS:
-            page = SetupFolderPage(key, title, description, current.get(key, ""))
-            self.folder_pages.append(page)
-            self.addPage(page)
+        self.addPage(SetupIntroPage(existing_lines))
+        self.category_page = SetupCategoryPage()
+        self.addPage(self.category_page)
         self.addPage(SetupFinishPage(self, playlist_folder))
 
     def results(self):
-        return {page.key: page.path() for page in self.folder_pages}
+        return list(self.category_page.added)
 
 
 # ---------------------------------------------------------------------------
@@ -12806,11 +12860,13 @@ class HourDetailDialog(QDialog):
         layout.addWidget(marks_label)
         self.mark_checks = []
         flags = app.break_marks.grid[hour % 24]
+        marks_form = QFormLayout()
         for slot, flag in zip(BreakMarks.SLOTS, flags):
-            check = QCheckBox(f"{slot} break")
-            check.setChecked(bool(flag))
+            check = YesNoCombo("Does not run", "Runs", bool(flag), true_first=True)
+            check.setAccessibleName(f"{BREAK_TITLES.get(slot, slot)} break")
             self.mark_checks.append(check)
-            layout.addWidget(check)
+            marks_form.addRow(f"{BREAK_TITLES.get(slot, slot)} break:", check)
+        layout.addLayout(marks_form)
         summary = QLabel(self.summary_text())
         summary.setWordWrap(True)
         summary.setAccessibleName("What plays in this hour")
@@ -12934,8 +12990,11 @@ class ScheduleDialog(QDialog):
         layout.addLayout(form)
 
         layout.addWidget(QLabel("Rotations in this schedule and the hours each one plays:"))
-        self.entry_list = QListWidget()
+        self.entry_list = ActionList()
         self.entry_list.setAccessibleName("Rotations in this schedule")
+        self.entry_list.edit_requested.connect(self.edit_hours)
+        self.entry_list.delete_requested.connect(
+            lambda: confirm_delete(self, "Remove this rotation from the schedule?") and self.remove_entry())
         layout.addWidget(self.entry_list)
         buttons = QHBoxLayout()
         for text, handler in (("Add Rotation", self.add_entry), ("Change Hours Of Selected", self.edit_hours),
@@ -12953,11 +13012,13 @@ class ScheduleDialog(QDialog):
         has_default = library.default_event() is not None
         is_dated = bool(event.get("start")) or (not event.get("default") and has_default
                                                and library.default_event()["id"] != event["id"])
-        self.dated_check = QCheckBox("Run only between two dates (leave this unticked for the everyday schedule that "
-                                     "plays whenever nothing else is scheduled)")
-        self.dated_check.setChecked(is_dated)
+        self.dated_check = YesNoCombo("Everyday schedule: no dates, plays whenever nothing else is scheduled",
+                                      "Between two dates: runs only from the start date to the end date", is_dated)
+        self.dated_check.setAccessibleName("Schedule type")
         self.dated_check.toggled.connect(self.on_dated)
-        layout.addWidget(self.dated_check)
+        type_form = QFormLayout()
+        type_form.addRow("Schedule type:", self.dated_check)
+        layout.addLayout(type_form)
         today = datetime.now().date()
         start = parse_moment(event.get("start"))
         end = parse_moment(event.get("end"))
@@ -12967,18 +13028,18 @@ class ScheduleDialog(QDialog):
         date_form.addRow("Starts on:", self.start_picker)
         date_form.addRow("Ends on (all of that day):", self.end_picker)
         layout.addLayout(date_form)
-        self.repeat_check = QCheckBox("Repeat every year (it comes back by itself as the season gets close)")
-        self.repeat_check.setChecked(bool(event.get("repeat")))
-        layout.addWidget(self.repeat_check)
+        self.repeat_check = YesNoCombo("Does not repeat", "Repeats every year: it comes back by itself as the season gets close",
+                                       bool(event.get("repeat")))
+        self.repeat_check.setAccessibleName("Repeat")
+        date_form.addRow("Repeat:", self.repeat_check)
 
-        self.default_check = QCheckBox("Default schedule (the program ticks this for you while this schedule is on air)")
-        self.default_check.setChecked(bool(library.find(event["id"]) and library.is_default_now(event)))
-        self._default_state = self.default_check.isChecked()
-        self.default_check.clicked.connect(self.keep_default_box)      # you can reach it and hear it, but only the program ticks it
-        self.default_check.setAccessibleName("Default schedule box, set by the program: "
-                                             + ("checked, this schedule is on air now" if self.default_check.isChecked()
-                                                else "not checked, this schedule is not on air now"))
-        layout.addWidget(self.default_check)
+        on_air_now = bool(library.find(event["id"]) and library.is_default_now(event))
+        self.default_status = QLabel("Everyday schedule status: " + (
+            "this schedule is the one on the air now." if on_air_now else "this schedule is not the one on the air now."))
+        self.default_status.setWordWrap(True)
+        self.default_status.setFocusPolicy(Qt.FocusPolicy.StrongFocus)      # the program sets this; you can reach it and hear it
+        self.default_status.setAccessibleName(self.default_status.text())
+        layout.addWidget(self.default_status)
 
         more = QFormLayout()
         self.jingle_combo = QComboBox()
@@ -13007,11 +13068,13 @@ class ScheduleDialog(QDialog):
         layout.addWidget(QLabel("Breaks that run while this schedule is on:"))
         self.mark_checks = []
         marks = (list(event.get("marks", [1, 1, 1, 1])) + [1, 1, 1, 1])[:4]
+        marks_form = QFormLayout()
         for slot, flag in zip(BreakMarks.SLOTS, marks):
-            check = QCheckBox(f"{slot} break")
-            check.setChecked(bool(flag))
+            check = YesNoCombo("Does not run", "Runs", bool(flag), true_first=True)
+            check.setAccessibleName(f"{BREAK_TITLES.get(slot, slot)} break")
             self.mark_checks.append(check)
-            layout.addWidget(check)
+            marks_form.addRow(f"{BREAK_TITLES.get(slot, slot)} break:", check)
+        layout.addLayout(marks_form)
         self.error_label = QLabel("")
         self.error_label.setWordWrap(True)
         self.error_label.setAccessibleName("Problems")
@@ -13041,10 +13104,6 @@ class ScheduleDialog(QDialog):
         self.error_label.setText(text)
         if text:
             self.app.announce(text)
-
-    def keep_default_box(self, _checked=False):
-        self.default_check.setChecked(self._default_state)
-        self.show_error("The program ticks the default schedule box by itself. It is checked while this schedule is on air.")
 
     def on_dated(self, checked):
         self.start_picker.setEnabled(checked)
@@ -13226,9 +13285,10 @@ class ScheduleTab(QWidget):
         heading.setWordWrap(True)
         heading.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         layout.addWidget(heading)
-        self.event_list = QListWidget()
+        self.event_list = ActionList()
         self.event_list.setAccessibleName("Schedules")
-        self.event_list.itemActivated.connect(lambda _item: self.edit_event())
+        self.event_list.edit_requested.connect(self.edit_event)
+        self.event_list.delete_requested.connect(self.remove_event)
         layout.addWidget(self.event_list)
         buttons = QHBoxLayout()
         for text, handler in (("New Schedule", self.add_event), ("Edit Selected (Enter)", self.edit_event),
@@ -16947,8 +17007,10 @@ class VoiceTrackerPage(QWidget):
         load_btn.clicked.connect(self.load_hour_clicked)
         layout.addWidget(load_btn)
         layout.addWidget(QLabel("The hour's playlist:"))
-        self.entries_list = QListWidget()
+        self.entries_list = ActionList(enter_edits=False)
         self.entries_list.setAccessibleName("The hour's playlist")
+        self.entries_list.delete_requested.connect(
+            lambda: confirm_delete(self, "Remove your recorded clip from the selected slot?") and self.remove_clicked())
         layout.addWidget(self.entries_list, 1)
         for text, handler in (("Record Into The Selected Slot (Ctrl+T)", self.record_clicked),
                               ("Hear The End Of The Song Before The Slot", lambda: self.preview_clicked("end")),
@@ -17519,8 +17581,9 @@ class StationLauncher(QWidget):
         self.alert_label.setWordWrap(True)
         self.alert_label.setAccessibleName("Launcher alerts")
         layout.addWidget(self.alert_label)
-        self.list = QListWidget()
+        self.list = ActionList(enter_edits=False)
         self.list.setAccessibleName("Stations")
+        self.list.delete_requested.connect(self.remove_selected)
         self.list.itemActivated.connect(lambda _item: self.toggle_selected())
         self.list.currentRowChanged.connect(self.on_row_changed)
         layout.addWidget(self.list, 1)
@@ -18626,8 +18689,10 @@ class MixBuilderDialog(QDialog):
         self.mode_combo.currentIndexChanged.connect(lambda _i: self.refresh_plan())
         layout.addWidget(QLabel("Songs in the mix, in order:"))
         body = QHBoxLayout()
-        self.list = QListWidget()
+        self.list = ActionList(enter_edits=False)
         self.list.setAccessibleName("Songs in the mix")
+        self.list.delete_requested.connect(
+            lambda: confirm_delete(self, "Remove the selected song from the mix?") and self.remove_song())
         self.list.currentRowChanged.connect(lambda _r: self.read_current())
         body.addWidget(self.list, 1)
         col = QVBoxLayout()
@@ -19991,6 +20056,10 @@ class BroadcastingApp(QWidget):
         self.playlist_generator = PlaylistGenerator(self.settings, self.rotation_library, self.rotation_schedule)
         self.event_library = EventLibrary(self.settings, on_changed=self.refresh_schedule_views)
         self.rotation_schedule.events = self.event_library
+        try:
+            self.migrate_break_folders()
+        except Exception as e:
+            _log_exception(type(e), e, e.__traceback__)
         self._active_schedule_id = self.current_schedule_id()
         self.break_marks = BreakMarks(self.settings, self.event_library)
         self.playlist_generator.events = self.event_library
@@ -20252,8 +20321,8 @@ class BroadcastingApp(QWidget):
 
     def analyze_all_imported_folders(self):
         paths = []
-        for key in ("music_library_folder", ":00", ":15", ":30", ":45", "ad_break_folder"):
-            paths += scan_audio_files(self.settings.value(key, ""))
+        for category in self.category_library.categories:
+            paths += scan_audio_files(category.get("folder", ""))
         if paths:
             self.normalizer.start(paths)
 
@@ -20373,19 +20442,25 @@ class BroadcastingApp(QWidget):
         return str(self.settings.value("setup_complete", "false")).lower() == "true"
 
     def run_setup_wizard(self):
-        current = {key: self.settings.value(key, "") for key, _t, _d in WIZARD_STEPS}
-        wizard = SetupWizard(self, current, self.playlist_generator.output_folder())
+        existing = [self.category_library.describe(c) for c in self.category_library.categories]
+        wizard = SetupWizard(self, existing, self.playlist_generator.output_folder())
         if wizard.exec() == QDialog.DialogCode.Accepted:
             self.apply_setup(wizard.results())
         elif not self.setup_complete():
             self.update_status("Setup was not finished. It will ask again next time you open Vision Studio.")
 
     def apply_setup(self, results):
-        """Saves every folder from the wizard and creates the playlist folder. Never starts playback."""
-        previous_root = str(self.settings.value("music_library_folder", "") or "")
-        for key, path in results.items():
-            if path:
-                self.settings.setValue(key, path)
+        """Makes a category of everything the wizard collected and creates the playlist folder. Never starts playback."""
+        have = {os.path.normcase(os.path.normpath(c.get("folder", ""))): c for c in self.category_library.categories}
+        made, skipped = [], []
+        for item in results:
+            key = os.path.normcase(os.path.normpath(item["folder"]))
+            if key in have:
+                skipped.append(have[key]["name"])      # that folder is already a category: no duplicate
+                continue
+            have[key] = self.create_category(item["name"], item["kind"], item["folder"], quiet=True)
+            made.append(item)
+        results = made
         playlist_folder = self.playlist_generator.output_folder()
         try:
             os.makedirs(playlist_folder, exist_ok=True)
@@ -20394,16 +20469,19 @@ class BroadcastingApp(QWidget):
         self.settings.setValue("playlist_output_folder", playlist_folder)
         self.playlist_folder_label.setText(f"Playlist folder: {playlist_folder}")
         self.settings.setValue("setup_complete", "true")
-        root = results.get("music_library_folder", "")
-        if root and os.path.isdir(root):
-            self.use_music_library_folder(root, previous_root, quiet=True)
-            self.rotation_library.detect_new_files()
+        self.categories_tab.refresh()
         self.rotations_tab.refresh()
         self.schedule_tab.refresh()
         self.refresh_queue_list()
-        self.analyze_all_imported_folders()
         self.refresh_status_tree()
-        self.announce("Setup saved. Choose Start Rotation when you are ready to go on air.")
+        count = len(results)
+        text = (f"Setup saved: {count} categor{'y' if count == 1 else 'ies'} added. " if count else "Setup saved. ")
+        if skipped:
+            text += "Already a category, so not added again: " + ", ".join(skipped) + ". "
+        if any(i["kind"] == "music" for i in results):
+            text += "Make a rotation from your music category on the Rotations page, then put it in a schedule. "
+        text += "Choose Start Rotation when you are ready to go on air."
+        self.announce(text)
 
     # --- status tree ---
     def build_status_tree(self):
@@ -20660,8 +20738,10 @@ class BroadcastingApp(QWidget):
         toggle_btn.clicked.connect(self.toggle_recording)
         layout.addRow(toggle_btn)
         layout.addRow(QLabel("Live show times: recording starts and stops by itself at these times."))
-        self.show_list = QListWidget()
+        self.show_list = ActionList(enter_edits=False)
         self.show_list.setAccessibleName("Live show recording times")
+        self.show_list.delete_requested.connect(
+            lambda: confirm_delete(self, "Remove the selected live show time?") and self.remove_live_show())
         self.show_list.setMaximumHeight(140)
         layout.addRow(self.show_list)
         show_buttons = QHBoxLayout()
@@ -21937,26 +22017,30 @@ class BroadcastingApp(QWidget):
         library = self.category_library
         added = library.import_folder(folder, kind)
         for category in added:
-            if kind == "music":
+            if kind in ("music", "ad"):
                 category["active"] = True
             self.normalizer.start(scan_audio_files(category["folder"]))
         if added:
             library._changed()
         return added
 
-    def create_category(self, name, kind, folder, slots=None):
+    def create_category(self, name, kind, folder, quiet=False):
         """A new category: a title, a folder and what is in it."""
         library = self.category_library
-        category = library.add_category(folder, name, kind, active=(kind == "music"), slots=slots)
+        category = library.add_category(folder, name, kind, active=(kind in ("music", "ad")))
         library._changed()
         files = scan_audio_files(folder)
         self.normalizer.start(files)
         if kind == "music":
             warm_track_info(files)
-        if kind == "break":
-            served = ", ".join(BREAK_TITLES[k] for k in library.slots_of(category))
-            self.announce(f"Category {name} saved: {len(files)} files, for these breaks: {served}. A rotation plays it once "
-                          "you pick it for that break on the Rotations page. Nothing on the air changed.")
+        if quiet:
+            return category
+        if kind in ("top", "quarter_past", "half", "quarter_to", "holiday", "ad"):
+            label = CATEGORY_TYPE_LABELS[kind]
+            use = ("Holiday rotations play it for the four jingle breaks." if kind == "holiday" else
+                   "Commercials play between two jingles in the breaks." if kind == "ad" else
+                   f"Standard rotations play it for the {label.lower()} break.")
+            self.announce(f"Category {name} saved as {label}: {len(files)} files. {use} It takes part from the next break.")
         elif kind == "music":
             self.announce(f"Category {name} saved: {len(files)} songs. It plays once a rotation uses it: make one on the "
                           "Rotations page.")
@@ -21964,6 +22048,71 @@ class BroadcastingApp(QWidget):
             self.announce(f"Category {name} saved: {len(files)} files. It stays off the air until you switch it on or "
                           "use it in a dated schedule.")
         return category
+
+    def update_category(self, category, name, kind, folder):
+        """A category was edited (Enter on it): title, type and folder in one go. Music already queued is not cut;
+        a new folder's music starts at midnight or Take Over Now."""
+        library = self.category_library
+        old_kind = category.get("type")
+        feeds = old_kind == "music" and self.category_feeds_today(category)
+        notes = []
+        if name and name != category["name"]:
+            library.rename(category["id"], name)
+        if kind != old_kind:
+            if old_kind == "music" and kind != "music":
+                names = self.rotation_library.drop_category(category["id"])
+                if names:
+                    notes.append("The rotation " + ", ".join(names) + " no longer plays it.")
+                category["active"] = False
+                category.pop("library", None)
+                category["rotation_id"] = None
+                if feeds and not self.voice_only:
+                    removed = self.rotation.remove_songs_under([category.get("folder", "")])
+                    notes.append(f"{removed} of its songs left the queue.")
+            elif old_kind != "music" and kind == "music":
+                category["active"] = True
+            if kind == "ad":
+                category["active"] = True
+            library.set_type(category["id"], kind)
+            if feeds and not self.voice_only:
+                self.generate_schedule(datetime.now().date(), quiet=True, retake=False)
+        if folder and os.path.normcase(os.path.normpath(folder)) != os.path.normcase(os.path.normpath(category.get("folder", "-"))):
+            self.change_category_folder(category, folder, quiet=True)
+            notes.append(f"Folder is now {folder}: {len(scan_audio_files(folder))} files.")
+            if category.get("type") == "music" and self.category_feeds_today(category):
+                notes.append("The new music starts at midnight, or press Take Over Now on the Schedule page.")
+        library._changed()
+        self.announce(f"Category {category['name']} saved as {CATEGORY_TYPE_LABELS.get(category.get('type'), category.get('type'))}. "
+                      + " ".join(notes) + ("" if notes else "Nothing on the air changed."))
+
+    def migrate_break_folders(self):
+        """Once, when this version first starts: the station folders for the top of the hour, quarter past, half past,
+        quarter to and the commercials become categories of the matching types, so nothing on the air changes. The
+        older breaks categories were already converted when the categories loaded."""
+        library = self.category_library
+        notes = list(getattr(library, "converted_notes", []) or [])
+        if str(self.settings.value("breaks_migrated", "false")).lower() != "true":
+            for slot in BREAK_KEYS:
+                folder = str(self.settings.value(BREAK_FOLDER_KEYS[slot], "") or "")
+                kind = SLOT_TYPE[slot]
+                if not folder or not os.path.isdir(folder):
+                    continue
+                norm = os.path.normcase(os.path.normpath(folder))
+                if any(c.get("type") == kind and os.path.normcase(os.path.normpath(c.get("folder", "-"))) == norm
+                       for c in library.categories):
+                    continue
+                taken = {c["name"].lower() for c in library.categories}
+                label = CATEGORY_TYPE_LABELS[kind]
+                name = label if label.lower() not in taken else f"{label} (station folder)"
+                library.add_category(folder, name, kind, active=True)
+                notes.append(f"Your station folder for {label.lower()} is now the category {name}")
+            self.settings.setValue("breaks_migrated", "true")
+            library.save()
+        if notes:
+            RUN_LOG.write("START", "Break folders: " + "; ".join(notes))
+            text = ("Break folders moved to categories: " + "; ".join(notes) + ". Find them on the Categories page; press Enter "
+                    "on one to change it.")
+            QTimer.singleShot(4000, lambda t=text: self.announce(t))
 
     def category_feeds_today(self, category):
         """Does this music category play at some hour today?"""
@@ -22059,10 +22208,10 @@ class BroadcastingApp(QWidget):
         return category
 
     # --- rotations ---
-    def create_rotation(self, name, category_ids, breaks=None):
+    def create_rotation(self, name, category_ids, programming="standard"):
         rotation = self.rotation_library.add_rotation(name, "", True, auto=False, notify=False, regular=False,
                                                       category_ids=category_ids)
-        rotation.breaks = {k: v for k, v in (breaks or {}).items() if k in BREAK_KEYS and v}
+        rotation.programming = "holiday" if programming == "holiday" else "standard"
         rotation.folders()
         self.rotation_library._changed("categories")
         files = rotation.track_paths()
@@ -22077,13 +22226,13 @@ class BroadcastingApp(QWidget):
         today = datetime.now().date()
         return any(self.rotation_schedule.rotation_id_for(today, h) == rotation_id for h in range(24))
 
-    def update_rotation(self, rotation, name, category_ids, breaks=None):
+    def update_rotation(self, rotation, name, category_ids, programming=None):
         feeds = self.rotation_in_today_plan(rotation.id)    # on the air today: the change waits for midnight or Take Over Now
         if name and name != rotation.name:
             self.rotation_library.rename_rotation(rotation.id, name)
-        breaks_changed = breaks is not None and {k: v for k, v in breaks.items() if v} != rotation.breaks
-        if breaks is not None:
-            self.rotation_library.set_breaks(rotation.id, breaks)
+        breaks_changed = programming is not None and programming != rotation.programming
+        if programming is not None:
+            self.rotation_library.set_programming(rotation.id, programming)
         self.rotation_library.set_categories(rotation.id, category_ids)
         self.rotation.forget_song_caches()
         self.normalizer.start(rotation.track_paths())
@@ -22093,7 +22242,7 @@ class BroadcastingApp(QWidget):
             text += (" It is on the air today, so the playlists and the queue stay as they are. The change starts at midnight, "
                      "or press Take Over Now on the Schedule page.")
             if breaks_changed:
-                text += " Its break choices apply from the next break."
+                text += " Its programming choice (Standard or Holiday) applies from the next break."
         else:
             text += " Nothing on the air changed."
         self.announce(text)
@@ -22694,8 +22843,10 @@ class BroadcastingApp(QWidget):
         layout.addWidget(self.live_status_label)
 
         layout.addWidget(QLabel("Live shows:"))
-        self.live_show_list = QListWidget()
+        self.live_show_list = ActionList(enter_edits=False)
         self.live_show_list.setAccessibleName("Live shows")
+        self.live_show_list.delete_requested.connect(
+            lambda: confirm_delete(self, "Remove the selected live show?") and self.remove_live_show())
         self.live_show_list.setMaximumHeight(140)
         self.live_show_list.currentRowChanged.connect(self.on_live_show_selected)
         layout.addWidget(self.live_show_list)
@@ -23149,8 +23300,10 @@ class BroadcastingApp(QWidget):
         layout.addWidget(self.vt_status_label)
 
         layout.addWidget(QLabel("People who can voice track:"))
-        self.vt_account_list = QListWidget()
+        self.vt_account_list = ActionList(enter_edits=False)
         self.vt_account_list.setAccessibleName("People who can voice track")
+        self.vt_account_list.delete_requested.connect(
+            lambda: confirm_delete(self, "Remove the selected person from voice tracking?") and self.remove_vt_account())
         self.vt_account_list.setMaximumHeight(130)
         self.vt_account_list.currentRowChanged.connect(self.on_vt_account_selected)
         layout.addWidget(self.vt_account_list)
@@ -23770,27 +23923,15 @@ class BroadcastingApp(QWidget):
         self.tab_jingles = QWidget()
         layout_j = QVBoxLayout()
         self.slot_labels = {}
-        for label, key in {":00 (Top)": ":00", ":15 (Past)": ":15",
-                            ":30 (Half)": ":30", ":45 (To)": ":45"}.items():
-            btn = QPushButton(f"Set Folder for {label}")
-            btn.setStyleSheet(BUTTON_STYLE_CONSOLE)
-            btn.clicked.connect(lambda checked, k=key: self.set_jingle_folder(k))
-            layout_j.addWidget(btn)
-            info = QLabel(describe_folder(self.settings.value(key, "")))
-            info.setWordWrap(True)
-            info.setAccessibleName(f"{label} folder: {info.text()}")
-            self.slot_labels[key] = info
-            layout_j.addWidget(info)
-
-        ad_btn = QPushButton("Set Ad Break Folder")
-        ad_btn.setStyleSheet(BUTTON_STYLE_CONSOLE)
-        ad_btn.clicked.connect(self.set_ad_break_folder)
-        layout_j.addWidget(ad_btn)
-        ad_info = QLabel(describe_folder(self.settings.value("ad_break_folder", "")))
-        ad_info.setWordWrap(True)
-        ad_info.setAccessibleName(f"Commercials folder: {ad_info.text()}")
-        self.slot_labels["ad_break_folder"] = ad_info
-        layout_j.addWidget(ad_info)
+        jingle_info = QLabel("The jingles and commercials of the breaks are now set on the Categories page. Make a category, "
+                             "choose its folder, and choose Top of the hour, Quarter past, Half past, Quarter to, "
+                             "Commercials or Holiday programming in the combo box. A rotation uses them automatically: "
+                             "Standard programming uses the break types, and a Holiday rotation uses Holiday programming "
+                             "for the four jingle breaks.")
+        jingle_info.setWordWrap(True)
+        jingle_info.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        jingle_info.setAccessibleName("Where the break folders are now set")
+        layout_j.addWidget(jingle_info)
         layout_j.addStretch(1)
         self.tab_jingles.setLayout(layout_j)
 
@@ -24782,8 +24923,11 @@ class BroadcastingApp(QWidget):
         crate_note.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         form.addRow(crate_note)
         layout.addLayout(form)
-        self.dj_rows_list = QListWidget()
+        self.dj_rows_list = ActionList()
         self.dj_rows_list.setAccessibleName("Extra schedule rows")
+        self.dj_rows_list.edit_requested.connect(self.dj_row_edit)
+        self.dj_rows_list.delete_requested.connect(
+            lambda: confirm_delete(self, "Remove the selected DJ schedule row?") and self.dj_row_remove())
         layout.addWidget(QLabel("Extra schedule rows:"))
         layout.addWidget(self.dj_rows_list)
         buttons = QHBoxLayout()
@@ -24993,8 +25137,12 @@ class BroadcastingApp(QWidget):
         box = QVBoxLayout()
         box.setContentsMargins(0, 0, 0, 0)
         box.addWidget(QLabel("Crates:"))
-        self.content_list = QListWidget()
+        self.content_list = ActionList()
         self.content_list.setAccessibleName("Crates and whether each is clean or explicit")
+        self.content_list.edit_requested.connect(self.change_crate)
+        self.content_list.delete_requested.connect(
+            lambda: confirm_delete(self, "Empty the selected crate? The music files are not touched.")
+            and self.remove_content_folder())
         box.addWidget(self.content_list, 1)
         row = QHBoxLayout()
         for text, kind in (("Put A Classics Folder In A Crate...", "classics"), ("Put A New School Folder In A Crate...", "newschool"),
@@ -25622,17 +25770,13 @@ class BroadcastingApp(QWidget):
     def play_break_sequence(self, slot):
         RUN_LOG.write("BREAK", f"{slot} break starting.")
         config = SLOT_CONFIG.get(slot, {"folder_key": slot, "sequence": "simple"})
-        jingle_folder = self.settings.value(config["folder_key"], "")
-        own_jingles, own_ads = self.rotation_break_files(slot)
+        jingle_folder = ""
+        own_jingles = self.rotation_break_files(slot)
         self.sequence_player.own_jingles = own_jingles
-        self.sequence_player.own_ads = own_ads
-        if own_jingles:
-            pass                            # the rotation on the air plays its own category for this break
-        elif not jingle_folder or not os.path.isdir(jingle_folder):
-            self.announce(f"No folder is set for the {slot} break, so no jingle will play. "
-                          f"Set it in the Jingles and Scheduler tab or run the setup wizard.")
-        elif not scan_audio_files(jingle_folder):
-            self.announce(f"The {slot} break folder has no audio files in it.")
+        if not own_jingles and not (self.category_library.files_for_types(("jingle", "sweeper"))):
+            self.warn_once(("nobreak", slot),
+                           f"There is no {CATEGORY_TYPE_LABELS[SLOT_TYPE[slot]]} category with audio, so the {slot} break "
+                           "plays no jingle. Make one on the Categories page and pick its type.")
         sequence = config["sequence"]
         if slot == ":00" and str(self.settings.value("top_hour_ads", "false")).lower() != "true":
             sequence = "simple"      # the top of the hour is just its own jingle; commercials stay at :15 and :45
@@ -25651,21 +25795,28 @@ class BroadcastingApp(QWidget):
         except Exception:
             return None
 
+    def warn_once(self, key, text):
+        """Says a problem once per run, so a missing category is not announced at every break."""
+        seen = getattr(self, "_warned_once", None)
+        if seen is None:
+            seen = self._warned_once = set()
+        if key not in seen:
+            seen.add(key)
+            self.announce(text)
+
     def rotation_break_files(self, slot):
-        """(jingles, ads): the audio of the on-air rotation's own categories for this break and for the commercials,
-        or None for the one that uses the station folder. A category with no audio falls back to the station folder."""
+        """The jingles of this break for the rotation on the air: its Standard categories, or the Holiday programming
+        categories when the rotation is Holiday. None when there are none."""
         rotation = self.on_air_rotation()
         if rotation is None:
-            return None, None
-        found = []
-        for key in (slot, "ad"):
-            files = rotation.break_files(key)
-            if rotation.breaks.get(key) and not files:
-                self.announce(f"The {rotation.name} category for the {BREAK_TITLES.get(key, key).lower()} has no audio, "
-                              "so the station folder is used.")
-                files = None
-            found.append(files or None)
-        return found[0], found[1]
+            library = self.category_library
+            return library.jingle_files(slot, "standard")
+        files = rotation.break_files(slot)
+        if rotation.programming == "holiday" and not self.category_library.categories_of("holiday"):
+            self.warn_once(("noholiday", rotation.id),
+                           f"{rotation.name} is set to Holiday programming but there is no Holiday programming category, "
+                           "so it plays the standard breaks.")
+        return files
 
     def on_break_upcoming(self, slot, target):
         """About two minutes before a mark: the engine starts protecting the song on air."""
@@ -25729,16 +25880,6 @@ class BroadcastingApp(QWidget):
             _log_exception(type(e), e, e.__traceback__)
 
     # --- Folder pickers: choosing a folder also starts loudness analysis right away ---
-    def set_library_folder(self):
-        self.choose_folder_setting("music_library_folder", "Music library")
-
-    def set_jingle_folder(self, key):
-        titles = dict(FOLDER_SETTINGS)
-        self.choose_folder_setting(key, titles.get(key, key))
-
-    def set_ad_break_folder(self):
-        self.choose_folder_setting("ad_break_folder", "Commercials")
-
     def choose_folder_setting(self, key, title):
         """One place that sets any folder: saves it, starts loudness analysis, and (for music) builds
         the rotations, the schedule and this hour's playlist."""
@@ -25758,16 +25899,7 @@ class BroadcastingApp(QWidget):
             return
         files = scan_audio_files(folder)
         self.normalizer.start(files)
-        if key == "music_library_folder":
-            self.settings.setValue("setup_complete", "true")
-            self._rescan_in_progress = False
-            self.use_music_library_folder(folder, previous=start)
-            self.rotation_library.detect_new_files()
-            self.rotations_tab.refresh()
-            self.schedule_tab.refresh()
-            self.categories_tab.refresh()
-        else:
-            self.announce(f"{title} folder set: {len(files)} audio files found.")
+        self.announce(f"{title} folder set: {len(files)} audio files found.")
 
     def show_folder(self, key, title, folder):
         text = describe_folder(folder)
@@ -25781,8 +25913,9 @@ class BroadcastingApp(QWidget):
         if self.voice_only:
             self.announce("Voice tracking only is on. Turn it off in the Voice Track menu to run the station.")
             return
-        if not self.rotation_library.rotations and not self.settings.value("music_library_folder", ""):
-            self.announce("No music folder is set. Open Settings with Control O and choose your music library folder.")
+        if not self.rotation_library.rotations:
+            self.announce("There is no rotation yet. Make a music category on the Categories page, a rotation on the "
+                          "Rotations page, and put it in a schedule on the Schedule page.")
             return
         self.ensure_hour_playlists()
         self.rotation.start()
