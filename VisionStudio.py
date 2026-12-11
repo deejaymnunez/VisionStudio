@@ -2104,16 +2104,19 @@ class RotationSchedule:
 # Categories and spot groups (jingles, sweepers, ads) feeding the sandwich
 # ---------------------------------------------------------------------------
 
-CATEGORY_TYPES = ("music", "top", "quarter_past", "half", "quarter_to", "ad", "holiday", "jingle", "sweeper")
-SLOT_TYPE = {":00": "top", ":15": "quarter_past", ":30": "half", ":45": "quarter_to", "ad": "ad"}   # break -> the category type
-CATEGORY_TYPE_LABELS = {"music": "Music", "top": "Top of the hour", "quarter_past": "Quarter past", "half": "Half past",
-                        "quarter_to": "Quarter to", "ad": "Commercials", "holiday": "Holiday programming",
+CATEGORY_TYPES = ("music", "top", "jingles", "half", "ad", "holiday", "jingle", "sweeper")
+SLOT_TYPE = {":00": "top", ":15": "jingles", ":30": "half", ":45": "jingles", "ad": "ad"}   # break -> the category type
+OLD_QUARTER_TYPES = ("quarter_past", "quarter_to")      # the two older types that are now one: Jingles
+CATEGORY_TYPE_LABELS = {"music": "Music", "top": "Top of the hour", "jingles": "Jingles (quarter past and quarter to)",
+                        "half": "Half past", "ad": "Commercials", "holiday": "Holiday programming",
                         "jingle": "Jingles (older kind)", "sweeper": "Sweepers (older kind)"}
 JINGLE_BREAKS = (":00", ":15", ":30", ":45")
 BREAK_KEYS = (":00", ":15", ":30", ":45", "ad")        # the breaks of an hour; "ad" is the commercials
 BREAK_TITLES = {":00": "Top of the hour", ":15": "Quarter past", ":30": "Half past", ":45": "Quarter to",
                 "ad": "Commercials"}
-TYPE_SLOT_OF = {v: k for k, v in SLOT_TYPE.items()}
+TYPE_SLOTS = {}                                         # category type -> the breaks it serves
+for _slot, _type in SLOT_TYPE.items():
+    TYPE_SLOTS.setdefault(_type, []).append(_slot)
 BREAK_FOLDER_KEYS = {":00": ":00", ":15": ":15", ":30": ":30", ":45": ":45", "ad": "ad_break_folder"}   # the station folders
 AD_WORDS = {"ad", "ads", "advert", "adverts", "advertisement", "advertisements", "commercial",
             "commercials", "spot", "spots", "sponsor", "sponsors", "underwriting"}
@@ -2158,6 +2161,19 @@ class CategoryLibrary:
         except Exception:
             self.categories = []
         self.convert_older_break_categories()
+        self.convert_quarter_categories()
+
+    def convert_quarter_categories(self):
+        """Quarter past and Quarter to are now one type, Jingles, played before and after the commercials at :15 and :45.
+        Categories of the two older types become Jingles. No folder or file is touched."""
+        changed = []
+        for category in self.categories:
+            if category.get("type") in OLD_QUARTER_TYPES:
+                category["type"] = "jingles"
+                changed.append(f"{category['name']} is now {CATEGORY_TYPE_LABELS['jingles']}")
+        self.quarter_notes = changed
+        if changed:
+            self.save()
 
     def convert_older_break_categories(self):
         """The earlier 'breaks' kind (with ticked breaks) becomes one of the types in the combo box: one break
@@ -2206,6 +2222,16 @@ class CategoryLibrary:
         self.categories.append(category)
         return category
 
+    def category_with_folder(self, folder, exclude_id=None):
+        """The category that already uses this folder, or None. A folder can belong to one category only."""
+        if not folder:
+            return None
+        norm = os.path.normcase(os.path.normpath(folder))
+        for category in self.categories:
+            if category.get("id") != exclude_id and os.path.normcase(os.path.normpath(category.get("folder", "-"))) == norm:
+                return category
+        return None
+
     def categories_of(self, kind):
         return [c for c in self.categories if c.get("type") == kind]
 
@@ -2213,8 +2239,8 @@ class CategoryLibrary:
         """The breaks a category serves automatically: a Top of the hour category the top of the hour and so on,
         Commercials the commercials, and Holiday programming the four jingle breaks in a Holiday rotation."""
         kind = category.get("type")
-        if kind in TYPE_SLOT_OF:
-            return [TYPE_SLOT_OF[kind]]
+        if kind in TYPE_SLOTS:
+            return list(TYPE_SLOTS[kind])
         if kind == "holiday":
             return list(JINGLE_BREAKS)
         return []
@@ -2253,7 +2279,14 @@ class CategoryLibrary:
         subfolders becomes one category per subfolder. Returns the categories added.
         Imported categories are off until you switch them on.
         """
-        added = [self.add_category(path, category_type=forced_type) for path in self.audio_folders(folder)]
+        self.skipped_folders = []
+        added = []
+        for path in self.audio_folders(folder):
+            used = self.category_with_folder(path)
+            if used is not None:
+                self.skipped_folders.append(used["name"])
+                continue
+            added.append(self.add_category(path, category_type=forced_type))
         if added:
             self._changed()
         return added
@@ -2350,7 +2383,7 @@ class CategoryLibrary:
         if category.get("type") == "music":
             return f"{category['name']} (music) - {category['folder']}"
         label = CATEGORY_TYPE_LABELS.get(category.get("type"), category.get("type", ""))
-        if category.get("type") in ("top", "quarter_past", "half", "quarter_to", "holiday"):
+        if category.get("type") in ("top", "jingles", "half", "holiday"):
             return f"{category['name']} ({label}) - {category['folder']}"
         state = "in the regular schedule" if self.is_active(category) else "not in the regular schedule"
         return f"{category['name']} ({label}, {state}) - {category['folder']}"
@@ -6216,8 +6249,8 @@ class SequencePlayer:
         different file from the first when more than one exists.
         """
         self.queue = []
-        # The jingles of this break come from the categories of the rotation on the air (Top of the hour, Quarter past,
-        # Half past or Quarter to for Standard programming, Holiday programming for a Holiday rotation). Only when
+        # The jingles of this break come from the categories of the rotation on the air (Top of the hour, Jingles for
+        # the :15 and :45 breaks, Half past for Standard programming, Holiday programming for a Holiday rotation). Only when
         # there is none do the older jingle and sweeper categories you switched on play.
         own_jingles = list(getattr(self, "own_jingles", None) or [])
         jingles = list(own_jingles)
@@ -10197,8 +10230,8 @@ class RotationDialog(QDialog):
         programming_form = QFormLayout()
         self.programming_combo = QComboBox()
         self.programming_combo.setAccessibleName("Programming of this rotation")
-        self.programming_combo.addItem("Standard programming: the breaks come from your Top of the hour, Quarter past, "
-                                       "Half past, Quarter to and Commercials categories", "standard")
+        self.programming_combo.addItem("Standard programming: the breaks come from your Top of the hour, Jingles, "
+                                       "Half past and Commercials categories", "standard")
         self.programming_combo.addItem("Holiday programming: the four jingle breaks come from your Holiday programming "
                                        "category; commercials stay the same", "holiday")
         if rotation is not None:
@@ -10339,7 +10372,7 @@ class RotationsTab(QWidget):
         self.app = app
         layout = QVBoxLayout()
         info = QLabel("Rotations: a rotation is the music of one or more music categories. The breaks (top of the hour, "
-                      "quarter past, half past, quarter to and commercials) are placed in it automatically from your "
+                      "jingles at quarter past and quarter to, half past and commercials) are placed in it automatically from your "
                       "categories: choose Standard programming, or Holiday programming for a holiday rotation. Make a "
                       "rotation, give it a name and pick its music categories. Then put it in a schedule on the Schedule "
                       "page. Press Enter on a rotation to change it, or Delete to remove it. Nothing is built for you.")
@@ -10493,7 +10526,7 @@ class CategoriesTab(QWidget):
         self.app = app
         layout = QVBoxLayout()
         info = QLabel("Categories: choose New Category, give it a title, point it at a folder, say what it is in the "
-                      "combo box (Music, Top of the hour, Quarter past, Half past, Quarter to, Commercials or Holiday "
+                      "combo box (Music, Top of the hour, Jingles, Half past, Commercials or Holiday "
                       "programming) and save. A music category plays once a rotation uses it: make the rotation on the "
                       "Rotations page. The breaks are filled in from these categories automatically. Press Enter on a "
                       "category to change it, or Delete to remove it. A new folder's music starts at midnight, or when "
@@ -10572,13 +10605,18 @@ class CategoriesTab(QWidget):
             return
         kind = dict(self.TYPE_CHOICES)[choice]
         added = self.app.import_category_folder(folder, kind)
+        skipped = list(getattr(self.app.category_library, "skipped_folders", []) or [])
         if not added:
-            self.app.update_status("No audio files found in that folder, so no category was made.")
+            if skipped:
+                self.app.announce("That folder is already a category, so it was not added twice: " + ", ".join(skipped) + ".")
+            else:
+                self.app.update_status("No audio files found in that folder, so no category was made.")
             return
         names = ", ".join(f"{c['name']} ({CATEGORY_TYPE_LABELS.get(c['type'], c['type'])})" for c in added)
         extra = " Make a rotation from it on the Rotations page; nothing plays until a schedule uses that rotation." \
             if kind == "music" else " The breaks use it automatically from the next break."
-        self.app.announce(f"Imported {names}.{extra}")
+        also = (" Not added twice, already categories: " + ", ".join(skipped) + ".") if skipped else ""
+        self.app.announce(f"Imported {names}.{extra}{also}")
 
     def change_folder(self):
         category = self.selected()
@@ -10595,7 +10633,7 @@ class CategoriesTab(QWidget):
         if category.get("type") == "music":
             self.app.announce("A music category plays in every rotation that lists it. Change that on the Rotations page.")
             return
-        if category.get("type") in ("top", "quarter_past", "half", "quarter_to", "holiday"):
+        if category.get("type") in ("top", "jingles", "half", "holiday"):
             self.app.announce("This category plays automatically in the rotations it belongs to: Standard rotations use "
                               "the break types and Holiday rotations use Holiday programming. Press Delete to remove it.")
             return
@@ -10911,7 +10949,7 @@ class SetupIntroPage(QWizardPage):
         super().__init__()
         self.setTitle("Welcome to Vision Studio setup")
         text = ("This short setup builds your categories. For each one you give a name, choose its folder and say what it "
-                "is in a combo box: Music, Top of the hour, Quarter past, Half past, Quarter to, Commercials or Holiday "
+                "is in a combo box: Music, Top of the hour, Jingles, Half past, Commercials or Holiday "
                 "programming. The breaks of every hour are filled in from these categories. Nothing starts playing until "
                 "you choose Start Rotation yourself. You can skip this step, and run this setup again any time from the "
                 "Settings tab to add more.")
@@ -20458,7 +20496,10 @@ class BroadcastingApp(QWidget):
             if key in have:
                 skipped.append(have[key]["name"])      # that folder is already a category: no duplicate
                 continue
-            have[key] = self.create_category(item["name"], item["kind"], item["folder"], quiet=True)
+            made_category = self.create_category(item["name"], item["kind"], item["folder"], quiet=True)
+            if made_category is None:
+                continue
+            have[key] = made_category
             made.append(item)
         results = made
         playlist_folder = self.playlist_generator.output_folder()
@@ -22027,6 +22068,12 @@ class BroadcastingApp(QWidget):
     def create_category(self, name, kind, folder, quiet=False):
         """A new category: a title, a folder and what is in it."""
         library = self.category_library
+        used = library.category_with_folder(folder)
+        if used is not None:
+            if not quiet:
+                self.announce(f"That folder is already the category {used['name']}, so no second category was made. "
+                              "Change that category instead if it needs another type.")
+            return None
         category = library.add_category(folder, name, kind, active=(kind in ("music", "ad")))
         library._changed()
         files = scan_audio_files(folder)
@@ -22035,10 +22082,11 @@ class BroadcastingApp(QWidget):
             warm_track_info(files)
         if quiet:
             return category
-        if kind in ("top", "quarter_past", "half", "quarter_to", "holiday", "ad"):
+        if kind in ("top", "jingles", "half", "holiday", "ad"):
             label = CATEGORY_TYPE_LABELS[kind]
             use = ("Holiday rotations play it for the four jingle breaks." if kind == "holiday" else
                    "Commercials play between two jingles in the breaks." if kind == "ad" else
+                   "Standard rotations play it before and after the commercials at quarter past and quarter to." if kind == "jingles" else
                    f"Standard rotations play it for the {label.lower()} break.")
             self.announce(f"Category {name} saved as {label}: {len(files)} files. {use} It takes part from the next break.")
         elif kind == "music":
@@ -22056,6 +22104,10 @@ class BroadcastingApp(QWidget):
         old_kind = category.get("type")
         feeds = old_kind == "music" and self.category_feeds_today(category)
         notes = []
+        used = library.category_with_folder(folder, exclude_id=category["id"]) if folder else None
+        if used is not None:
+            notes.append(f"That folder is already the category {used['name']}, so the folder was not changed.")
+            folder = ""
         if name and name != category["name"]:
             library.rename(category["id"], name)
         if kind != old_kind:
@@ -22090,7 +22142,7 @@ class BroadcastingApp(QWidget):
         quarter to and the commercials become categories of the matching types, so nothing on the air changes. The
         older breaks categories were already converted when the categories loaded."""
         library = self.category_library
-        notes = list(getattr(library, "converted_notes", []) or [])
+        notes = list(getattr(library, "converted_notes", []) or []) + list(getattr(library, "quarter_notes", []) or [])
         if str(self.settings.value("breaks_migrated", "false")).lower() != "true":
             for slot in BREAK_KEYS:
                 folder = str(self.settings.value(BREAK_FOLDER_KEYS[slot], "") or "")
@@ -23924,7 +23976,7 @@ class BroadcastingApp(QWidget):
         layout_j = QVBoxLayout()
         self.slot_labels = {}
         jingle_info = QLabel("The jingles and commercials of the breaks are now set on the Categories page. Make a category, "
-                             "choose its folder, and choose Top of the hour, Quarter past, Half past, Quarter to, "
+                             "choose its folder, and choose Top of the hour, Jingles, Half past, "
                              "Commercials or Holiday programming in the combo box. A rotation uses them automatically: "
                              "Standard programming uses the break types, and a Holiday rotation uses Holiday programming "
                              "for the four jingle breaks.")
