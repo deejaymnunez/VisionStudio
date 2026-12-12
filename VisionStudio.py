@@ -9349,7 +9349,7 @@ class AccountManager(QObject):
             return text + " No license check yet."
         if data.get("enforced"):
             return text + (" Licensed." if data.get("licensed") else " " + (data.get("reason") or "Not licensed."))
-        return text + " Licenses are not being enforced."
+        return text + " Your account is active. Licenses are not being enforced yet."
 
     # --- the certificate ---
     def certificate_data(self):
@@ -10150,7 +10150,7 @@ class EncoderSlotWidget(QWidget):
         self.protocol_combo.currentTextChanged.connect(self.update_protocol_rows)
         self.update_protocol_rows()
         self.fill_account_choices()
-        self.account_combo.currentIndexChanged.connect(self.apply_account_mode)
+        self.account_combo.currentIndexChanged.connect(self.on_account_choice)
 
         save_btn = QPushButton("Save")
         save_btn.setAccessibleName(f"Save encoder {self.slot.slot_number}")
@@ -10229,6 +10229,59 @@ class EncoderSlotWidget(QWidget):
         except Exception:
             self.account_combo.setVisible(show)
         self.apply_account_mode()
+
+    def on_account_choice(self, *_args):
+        """The person picked where the details come from. An account station clears what was typed here, then fills it in."""
+        slug = str(self.account_combo.currentData() or "")
+        if slug:
+            for edit in (self.host_edit, self.port_edit, self.username_edit, self.source_password_edit,
+                         self.server_password_edit, self.mount_edit):
+                edit.clear()
+            self.fill_from_account(slug)
+        self.apply_account_mode()
+
+    def fill_from_account(self, slug):
+        """Shows the account station's server, port, mount and user in the (read-only) boxes. The password is not shown."""
+        account = getattr(self.bank, "account", None)
+        if account is None:
+            return
+
+        def work():
+            return account.fetch_encoder(slug)
+
+        def done(result, error):
+            save = getattr(self, "_save_after_fill", False)
+            self._save_after_fill = False
+            if not result:
+                self.bank.on_status(f"{self.slot.stream_name}: could not get the details from your account. {error}")
+                if save:
+                    self.save_settings()
+                return
+            self.host_edit.setText(str(result.get("host", "")))
+            self.port_edit.setText(str(result.get("port", "")))
+            self.mount_edit.setText(str(result.get("mount", "/live")))
+            self.username_edit.setText(str(result.get("user", "source")))
+            if result.get("bitrate"):
+                self.bitrate_edit.setText(str(result["bitrate"]))
+            self.protocol_combo.setCurrentText("Icecast")
+            self.format_combo.setCurrentText("MP3")
+            if save:
+                self.save_settings()
+            else:
+                self.bank.on_status(f"{self.slot.stream_name}: filled in from your account. Choose Save to keep it.")
+        account.run_async(work, done)
+
+    def link_to_account(self, slug):
+        """Used when the person agrees to switch this encoder to an account station."""
+        index = self.account_combo.findData(slug)
+        if index < 0:
+            self.fill_account_choices()
+            index = self.account_combo.findData(slug)
+        if index >= 0:
+            self._save_after_fill = True                    # saved as soon as the details have arrived
+            self.slot.server_password = ""
+            self.slot.source_password = ""
+            self.account_combo.setCurrentIndex(index)       # runs on_account_choice: clears, then fills in
 
     def apply_account_mode(self, *_args):
         """With an account station chosen, the details come from the account when streaming starts, so they are not typed."""
@@ -10385,8 +10438,42 @@ class EncoderBankWidget(QWidget):
     def attach_account(self, account):
         self.account = account
         account.changed.connect(lambda: [w.fill_account_choices() for w in self.slot_widgets])
+        account.changed.connect(lambda: QTimer.singleShot(300, self.offer_account_links))
         for widget in self.slot_widgets:
             widget.fill_account_choices()
+        if account.enabled() and account.signed_in():
+            QTimer.singleShot(2500, self.offer_account_links)
+
+    @staticmethod
+    def station_slug_of(name):
+        return re.sub(r"[^a-z0-9]+", "-", str(name).lower()).strip("-")
+
+    def offer_account_links(self):
+        """An encoder named like one of the account's stations (Vision Radio -> vision-radio) can take its details from the
+        account. The person is asked once; a No is remembered."""
+        account = self.account
+        if account is None or not (account.enabled() and account.signed_in()):
+            return
+        try:
+            declined = set(json.loads(str(self.settings.value("account_offer_declined", "[]"))))
+        except (ValueError, TypeError):
+            declined = set()
+        for widget in list(self.slot_widgets):
+            slot = widget.slot
+            slug = self.station_slug_of(slot.stream_name)
+            if getattr(slot, "account_slug", "") or slug not in account.stations or slug in declined or slot.state != "offline":
+                continue
+            answer = QMessageBox.question(
+                self, "Use your account's details?",
+                f"The encoder {slot.stream_name} has the same name as your station {slug}.\n\n"
+                "Switch it to take its details from your account? This removes the server, port, mount, user name and "
+                "passwords typed into this encoder, and fills them in from your account instead.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)
+            if answer == QMessageBox.StandardButton.Yes:
+                widget.link_to_account(slug)
+            else:
+                declined.add(slug)
+                self.settings.setValue("account_offer_declined", json.dumps(sorted(declined)))
 
     def start_slot(self, slot):
         slot.mixer_ref = self.mixer

@@ -374,3 +374,74 @@ def test_whole_program_has_the_account_page_and_the_gate_only_when_on(vs, qapp, 
     import inspect
     assert "self.account.gate()" in inspect.getsource(vs.BroadcastingApp.start_rotation)
     assert "account" not in inspect.getsource(vs.BroadcastingApp.stop_with_fade)
+
+
+def test_encoder_named_like_the_account_station_is_cleared_and_filled_in(vs, qapp, settings, service, monkeypatch):
+    started = []
+    bank, messages = make_bank(vs, settings, started)
+    account = vs.AccountManager(settings)
+    settings.setValue("account_enabled", "true")
+    bank.attach_account(account)
+    bank.add_slot()
+    widget, slot = bank.slot_widgets[0], bank.slots[0]
+    widget.name_edit.setText("Vision Radio")
+    widget.host_edit.setText("old.example.com")
+    widget.port_edit.setText("9999")
+    widget.mount_edit.setText("/old")
+    widget.username_edit.setText("olduser")
+    widget.source_password_edit.setText("old-secret")
+    widget.server_password_edit.setText("old-admin-secret")
+    widget.save_settings()
+    assert slot.stream_name == "Vision Radio" and slot.source_password == "old-secret"
+    account.sign_in(service["url"], "dj@example.com", "correct horse battery")
+    qapp.processEvents()
+    asked = []
+
+    def question(parent, title, text, *args):
+        asked.append(text)
+        return vs.QMessageBox.StandardButton.Yes
+    monkeypatch.setattr(vs.QMessageBox, "question", staticmethod(question))
+    bank.offer_account_links()
+    assert len(asked) == 1 and "Vision Radio" in asked[0] and "removes" in asked[0]
+    assert wait_for(qapp, lambda: slot.account_slug == "vision-radio" and widget.host_edit.text() == "panel.example.com"), messages
+    # the old details are gone, the new ones are in, the name is kept, and no password is kept anywhere
+    assert slot.stream_name == "Vision Radio"
+    assert widget.port_edit.text() == "8101" and widget.mount_edit.text() == "/live" and widget.username_edit.text() == "source"
+    assert widget.source_password_edit.text() == "" and widget.server_password_edit.text() == ""
+    assert slot.source_password == "" and slot.server_password == ""
+    saved = json.loads(settings.value("encoder_slots"))[0]
+    assert saved["account_slug"] == "vision-radio" and saved["source_password"] == "" and saved["server_password"] == ""
+    settings.sync()
+    text = open(settings.fileName()).read()
+    assert "old-secret" not in text and "old-admin-secret" not in text and "old.example.com" not in text
+    # asked only once: it is linked now
+    bank.offer_account_links()
+    assert len(asked) == 1
+
+
+def test_saying_no_is_remembered_and_other_names_are_not_asked_about(vs, qapp, settings, service, monkeypatch):
+    bank, _ = make_bank(vs, settings, [])
+    account = vs.AccountManager(settings)
+    settings.setValue("account_enabled", "true")
+    bank.attach_account(account)
+    bank.add_slot()
+    bank.add_slot()
+    bank.slot_widgets[0].name_edit.setText("Vision Radio")
+    bank.slot_widgets[0].save_settings()
+    bank.slot_widgets[1].name_edit.setText("Backup stream")
+    bank.slot_widgets[1].save_settings()
+    account.sign_in(service["url"], "dj@example.com", "correct horse battery")
+    qapp.processEvents()
+    asked = []
+    monkeypatch.setattr(vs.QMessageBox, "question", staticmethod(lambda p, t, text, *a: asked.append(text) or vs.QMessageBox.StandardButton.No))
+    bank.offer_account_links()
+    bank.offer_account_links()
+    assert len(asked) == 1 and bank.slots[0].account_slug == "" and bank.slots[1].account_slug == ""
+    assert json.loads(settings.value("account_offer_declined")) == ["vision-radio"]
+
+
+def test_status_says_the_account_is_active(vs, qapp, settings, service):
+    account = vs.AccountManager(settings)
+    settings.setValue("account_enabled", "true")
+    account.sign_in(service["url"], "dj@example.com", "correct horse battery")
+    assert "Your account is active" in account.status_text()
