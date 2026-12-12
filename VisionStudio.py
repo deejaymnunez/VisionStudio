@@ -9044,6 +9044,606 @@ def write_audio_file(path, audio, sr=MIX_SR, bitrate="256k"):
 # Encoder bank (up to 24 simulcast destinations, FFmpeg-backed, bundled)
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Account sign-in and license check. Everything here is OFF unless "Account sign-in" is switched on under
+# Settings, Account. With it off the program never contacts the account service and never checks a license.
+# ---------------------------------------------------------------------------
+
+# Set when a release should require a license whatever the setting says. Left False while the program is tested.
+LICENSE_REQUIRED = False
+# The account service's public license key (hex). Empty during testing: the program then remembers the key the
+# service gives at sign-in. A public key is safe to keep in the repo; the private key never leaves the server.
+LICENSE_PUBLIC_KEY_HEX = ""
+ACCOUNT_TIMEOUT = 8
+ACCOUNT_WARN_SECONDS = 3 * 86400
+
+# --- Ed25519 (RFC 8032), the same code the account service uses to sign certificates ---
+_ED_P = 2 ** 255 - 19
+_ED_Q = 2 ** 252 + 27742317777372353535851937790883648493
+_ED_D = -121665 * pow(121666, _ED_P - 2, _ED_P) % _ED_P
+_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
+
+
+def _ed_inv(x):
+    return pow(x, _ED_P - 2, _ED_P)
+
+
+def _ed_xrecover(y):
+    xx = (y * y - 1) * _ed_inv(_ED_D * y * y + 1)
+    x = pow(xx, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - xx) % _ED_P != 0:
+        x = x * _ED_I % _ED_P
+    if x % 2 != 0:
+        x = _ED_P - x
+    return x
+
+
+_ED_BY = 4 * _ed_inv(5) % _ED_P
+_ED_B = (_ed_xrecover(_ED_BY) % _ED_P, _ED_BY % _ED_P)
+
+
+def _ed_add(p, q):
+    x1, y1 = p
+    x2, y2 = q
+    t = _ED_D * x1 * x2 * y1 * y2
+    return ((x1 * y2 + x2 * y1) * _ed_inv(1 + t) % _ED_P, (y1 * y2 + x1 * x2) * _ed_inv(1 - t) % _ED_P)
+
+
+def _ed_mul(p, e):
+    result = (0, 1)
+    while e:
+        if e & 1:
+            result = _ed_add(result, p)
+        p = _ed_add(p, p)
+        e >>= 1
+    return result
+
+
+def _ed_decode(data):
+    if len(data) != 32:
+        raise ValueError("bad point")
+    y = int.from_bytes(data, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    if y >= _ED_P:
+        raise ValueError("bad point")
+    x = _ed_xrecover(y)
+    if x & 1 != sign:
+        x = _ED_P - x
+    if (-x * x + y * y - 1 - _ED_D * x * x * y * y) % _ED_P != 0:
+        raise ValueError("point is not on the curve")
+    return (x, y)
+
+
+def ed25519_verify(pub, message, signature):
+    """True only for a valid Ed25519 signature. Never raises."""
+    try:
+        if len(signature) != 64 or len(pub) != 32:
+            return False
+        big_r = _ed_decode(signature[:32])
+        a = _ed_decode(pub)
+        s = int.from_bytes(signature[32:], "little")
+        if s >= _ED_Q:
+            return False
+        k = int.from_bytes(hashlib.sha512(signature[:32] + pub + message).digest(), "little") % _ED_Q
+        return _ed_mul(_ED_B, s) == _ed_add(big_r, _ed_mul(a, k))
+    except Exception:
+        return False
+
+
+def read_certificate(public_key_hex, certificate_text, signature_hex, device_id):
+    """The certificate's contents if its signature is good and it was made for this PC, else None."""
+    try:
+        pub = bytes.fromhex(public_key_hex or "")
+        if not ed25519_verify(pub, certificate_text.encode(), bytes.fromhex(signature_hex or "")):
+            return None
+        data = json.loads(certificate_text)
+        if data.get("v") != 1 or data.get("device") != device_id:
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def license_decision(enabled, required, data, now, clock_high=0.0):
+    """May automation start? Returns (allowed, message). Only a start is ever refused; a show already on the air is not
+    touched. data is a verified certificate or None. clock_high is the latest time the program has seen, so putting the
+    PC's clock back does not stretch the grace period."""
+    if not (enabled or required):
+        return True, ""
+    if data is None:
+        if required:
+            return False, "Sign in to your account under Settings, Account to start automation."
+        return True, "You are not signed in to your account. Sign in under Settings, Account."
+    now = max(now, clock_high)
+    ends = time.strftime("%Y-%m-%d", time.localtime(data.get("valid_until", 0)))
+    if now > data.get("valid_until", 0):
+        if required or data.get("enforced"):
+            return False, (f"The license check from your account ran out on {ends}. Connect to the internet and choose "
+                           "Check License Now under Settings, Account.")
+        return True, ""
+    if data.get("enforced") and not data.get("licensed"):
+        return False, data.get("reason") or "This account has no active license."
+    if data.get("enforced") and data["valid_until"] - now < ACCOUNT_WARN_SECONDS:
+        return True, f"The license check from your account runs out on {ends}. Connect to the internet soon."
+    return True, ""
+
+
+class CredentialStore:
+    """The sign-in key of this PC, kept in Windows Credential Manager (not in the program's settings or in a file).
+    Where Credential Manager is not available the key is kept in memory only, so the person signs in again next time."""
+
+    def __init__(self):
+        self.memory = {}
+
+    def _target(self, url):
+        return "VisionStudio account " + (url or "").rstrip("/")
+
+    def get(self, url):
+        target = self._target(url)
+        if sys.platform != "win32":
+            return self.memory.get(target, "")
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class CREDENTIAL(ctypes.Structure):
+                _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD), ("TargetName", wintypes.LPWSTR),
+                            ("Comment", wintypes.LPWSTR), ("LastWritten", wintypes.FILETIME),
+                            ("CredentialBlobSize", wintypes.DWORD), ("CredentialBlob", ctypes.POINTER(ctypes.c_byte)),
+                            ("Persist", wintypes.DWORD), ("AttributeCount", wintypes.DWORD),
+                            ("Attributes", ctypes.c_void_p), ("TargetAlias", wintypes.LPWSTR),
+                            ("UserName", wintypes.LPWSTR)]
+            ptr = ctypes.POINTER(CREDENTIAL)()
+            if not ctypes.windll.advapi32.CredReadW(target, 1, 0, ctypes.byref(ptr)):
+                return self.memory.get(target, "")
+            try:
+                size = ptr.contents.CredentialBlobSize
+                raw = ctypes.string_at(ptr.contents.CredentialBlob, size)
+                return raw.decode("utf-16-le")
+            finally:
+                ctypes.windll.advapi32.CredFree(ptr)
+        except Exception:
+            return self.memory.get(target, "")
+
+    def set(self, url, secret):
+        """True when the key was saved to Credential Manager; False when it is only held for this session."""
+        target = self._target(url)
+        self.memory[target] = secret
+        if sys.platform != "win32":
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class CREDENTIAL(ctypes.Structure):
+                _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD), ("TargetName", wintypes.LPWSTR),
+                            ("Comment", wintypes.LPWSTR), ("LastWritten", wintypes.FILETIME),
+                            ("CredentialBlobSize", wintypes.DWORD), ("CredentialBlob", ctypes.POINTER(ctypes.c_byte)),
+                            ("Persist", wintypes.DWORD), ("AttributeCount", wintypes.DWORD),
+                            ("Attributes", ctypes.c_void_p), ("TargetAlias", wintypes.LPWSTR),
+                            ("UserName", wintypes.LPWSTR)]
+            blob = secret.encode("utf-16-le")
+            buffer = (ctypes.c_byte * len(blob)).from_buffer_copy(blob)
+            cred = CREDENTIAL()
+            cred.Type = 1                    # CRED_TYPE_GENERIC
+            cred.TargetName = target
+            cred.CredentialBlobSize = len(blob)
+            cred.CredentialBlob = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_byte))
+            cred.Persist = 2                 # CRED_PERSIST_LOCAL_MACHINE
+            cred.UserName = "VisionStudio"
+            return bool(ctypes.windll.advapi32.CredWriteW(ctypes.byref(cred), 0))
+        except Exception:
+            return False
+
+    def delete(self, url):
+        target = self._target(url)
+        self.memory.pop(target, None)
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.advapi32.CredDeleteW(target, 1, 0)
+            except Exception:
+                pass
+
+
+class AccountError(Exception):
+    pass
+
+
+def normalize_account_url(text):
+    """https://host[:port] without a trailing slash. http is accepted only for this computer (testing). '' when not usable."""
+    text = (text or "").strip().rstrip("/")
+    if not text:
+        return ""
+    if "://" not in text:
+        text = "https://" + text
+    parts = urllib.parse.urlsplit(text)
+    if not parts.hostname or parts.scheme not in ("https", "http"):
+        return ""
+    if parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
+        return ""
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def account_request(base_url, path, token="", body=None, timeout=ACCOUNT_TIMEOUT):
+    """One call to the account service. Returns the decoded JSON; raises AccountError with a message to show."""
+    url = normalize_account_url(base_url)
+    if not url:
+        raise AccountError("The account service address must start with https://.")
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {"Accept": "application/json", "User-Agent": "VisionStudio"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    request = urllib.request.Request(url + path, data=data, headers=headers, method="POST" if data is not None else "GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        message = ""
+        try:
+            message = json.loads(e.read().decode("utf-8")).get("error", "")
+        except Exception:
+            pass
+        raise AccountError(message or f"The account service answered with error {e.code}.")
+    except (urllib.error.URLError, socket.timeout, ConnectionError, OSError):
+        raise AccountError("The account service could not be reached. Check the internet connection and the address.")
+    except ValueError:
+        raise AccountError("The account service sent an answer the program could not read.")
+
+
+class AccountManager(QObject):
+    """Sign-in, the license certificate and the station details of an account. Calls to the service run on a worker
+    thread; results come back to the window through signals."""
+    changed = pyqtSignal()
+    _finished = pyqtSignal(object, object, str)
+
+    def __init__(self, settings):
+        super().__init__()
+        self._finished.connect(self._on_finished)
+        self.settings = settings
+        self.store = CredentialStore()
+        self.stations = []
+        try:
+            self.stations = json.loads(self.settings.value("account_stations", "[]"))
+        except Exception:
+            self.stations = []
+        self.busy = False
+
+    # --- settings ---
+    def enabled(self):
+        return str(self.settings.value("account_enabled", "false")).lower() == "true"
+
+    def url(self):
+        return normalize_account_url(str(self.settings.value("account_url", "")))
+
+    def email(self):
+        return str(self.settings.value("account_email", ""))
+
+    def device_id(self):
+        value = str(self.settings.value("account_device_id", ""))
+        if not value:
+            value = "pc-" + uuid.uuid4().hex
+            self.settings.setValue("account_device_id", value)
+        return value
+
+    def token(self):
+        return self.store.get(self.url()) if self.url() else ""
+
+    def signed_in(self):
+        return bool(self.token())
+
+    def public_key(self):
+        return LICENSE_PUBLIC_KEY_HEX or str(self.settings.value("account_public_key", ""))
+
+    def status_text(self):
+        if not self.enabled():
+            return "Account sign-in is off. The program works as before."
+        if not self.signed_in():
+            return "Account sign-in is on, but you are not signed in."
+        text = f"Signed in as {self.email()}."
+        data = self.certificate_data()
+        if data is None:
+            return text + " No license check yet."
+        if data.get("enforced"):
+            return text + (" Licensed." if data.get("licensed") else " " + (data.get("reason") or "Not licensed."))
+        return text + " Licenses are not being enforced."
+
+    # --- the certificate ---
+    def certificate_data(self):
+        text = str(self.settings.value("account_cert", ""))
+        sig = str(self.settings.value("account_cert_sig", ""))
+        return read_certificate(self.public_key(), text, sig, self.device_id()) if text else None
+
+    def clock_high(self):
+        try:
+            return float(self.settings.value("account_clock_high", 0))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def decide(self, now=None):
+        """(allowed, message) for starting automation, from what is stored. No network."""
+        now = now or time.time()
+        if not (self.enabled() or LICENSE_REQUIRED):
+            return True, ""                 # sign-in is off: nothing is checked and nothing is written
+        result = license_decision(True, LICENSE_REQUIRED, self.certificate_data(), now, self.clock_high())
+        if now > self.clock_high():
+            self.settings.setValue("account_clock_high", now)
+        return result
+
+    def gate(self, now=None):
+        """Used just before automation starts. When signed in, a certificate that is missing, older than an hour or refusing
+        is first refreshed online (a few seconds at most), so a renewed or withdrawn license is noticed at the next start and a PC
+        that is online is never refused because its certificate is old. Offline, the stored certificate decides."""
+        now = now or time.time()
+        if not (self.enabled() or LICENSE_REQUIRED):
+            return True, ""
+        allowed, message = self.decide(now)
+        data = self.certificate_data()
+        stale = data is None or now - data.get("issued", 0) > 3600
+        if self.signed_in() and (stale or not allowed):
+            self.refresh_license(timeout=5)
+            allowed, message = self.decide(now)
+        return allowed, message
+
+    # --- calls (blocking; use run_async from the window) ---
+    def sign_in(self, url, email, password):
+        base = normalize_account_url(url)
+        if not base:
+            raise AccountError("The account service address must start with https://.")
+        answer = account_request(base, "/api/v1/login", body={"email": email.strip(), "password": password,
+                                                              "device_id": self.device_id(),
+                                                              "device_name": socket.gethostname()[:60]})
+        token = answer.get("token", "")
+        if not token:
+            raise AccountError("The account service did not give a key for this PC.")
+        self.settings.setValue("account_url", base)
+        self.settings.setValue("account_email", email.strip())
+        saved = self.store.set(base, token)
+        self.stations = list(answer.get("stations", []))
+        self.settings.setValue("account_stations", json.dumps(self.stations))
+        if not LICENSE_PUBLIC_KEY_HEX:
+            try:
+                self.settings.setValue("account_public_key", account_request(base, "/api/v1/public-key").get("public_key", ""))
+            except AccountError:
+                pass
+        self.refresh_license()
+        self.changed.emit()
+        return saved
+
+    def sign_out(self):
+        base = self.url()
+        token = self.token()
+        if base and token:
+            try:
+                account_request(base, "/api/v1/logout", token=token, body={})
+            except AccountError:
+                pass
+            self.store.delete(base)
+        for key in ("account_cert", "account_cert_sig"):
+            self.settings.remove(key)
+        self.stations = []
+        self.settings.setValue("account_stations", "[]")
+        self.changed.emit()
+
+    def refresh_license(self, timeout=ACCOUNT_TIMEOUT):
+        """Gets a fresh certificate. Returns (ok, message). Also refreshes the list of stations."""
+        base, token = self.url(), self.token()
+        if not base or not token:
+            return False, "Not signed in."
+        try:
+            answer = account_request(base, "/api/v1/license", token=token, timeout=timeout)
+            if read_certificate(self.public_key(), answer.get("certificate", ""), answer.get("signature", ""), self.device_id()) is None:
+                return False, "The license answer could not be checked, so it was ignored."
+            self.settings.setValue("account_cert", answer["certificate"])
+            self.settings.setValue("account_cert_sig", answer["signature"])
+            try:
+                me = account_request(base, "/api/v1/me", token=token, timeout=timeout)
+                self.stations = list(me.get("stations", []))
+                self.settings.setValue("account_stations", json.dumps(self.stations))
+            except AccountError:
+                pass
+            return True, "License check updated."
+        except AccountError as e:
+            if "not signed in" in str(e).lower():          # the service no longer knows this PC
+                self.store.delete(base)
+            return False, str(e)
+
+    def fetch_encoder(self, slug):
+        base, token = self.url(), self.token()
+        if not base or not token:
+            raise AccountError("Not signed in to your account.")
+        return account_request(base, f"/api/v1/stations/{urllib.parse.quote(slug)}/encoder", token=token)
+
+    def run_async(self, work, done):
+        """Runs work() on a thread; done(result, error_text) is called on the window's thread."""
+        def target():
+            try:
+                result, error = work(), ""
+            except AccountError as e:
+                result, error = None, str(e)
+            except Exception as e:
+                result, error = None, f"Unexpected problem: {e}"
+            self._finished.emit(done, result, error)
+        threading.Thread(target=target, daemon=True).start()
+
+    def _on_finished(self, done, result, error):
+        try:
+            done(result, error)
+        except Exception as e:
+            _log_exception(type(e), e, e.__traceback__)
+
+    def fill_slot(self, slot, on_ready=None):
+        """Fills an account-linked encoder slot with its station's live-broadcast details, then calls on_ready(ok, message)
+        on the window's thread. The password stays in memory only."""
+        slug = slot.account_slug
+
+        def work():
+            return self.fetch_encoder(slug)
+
+        def done(result, error):
+            if result:
+                slot.server_host = str(result.get("host", ""))
+                slot.server_port = str(result.get("port", ""))
+                slot.mount_point = str(result.get("mount", "/live"))
+                slot.username = str(result.get("user", "source"))
+                slot.source_password = str(result.get("password", ""))
+                if result.get("bitrate"):
+                    slot.bitrate_kbps = str(result["bitrate"])
+                slot.audio_format = "MP3"
+                slot.protocol = "Icecast"
+                ok, message = True, f"{slot.stream_name}: details taken from your account."
+            elif slot.source_password:
+                ok, message = True, f"{slot.stream_name}: {error} Using the details from earlier this session."
+            else:
+                ok, message = False, f"{slot.stream_name} was not started. {error}"
+            if on_ready:
+                on_ready(ok, message)
+        self.run_async(work, done)
+
+
+class AccountSignInDialog(QDialog):
+    """Email and password for the account service. The password is used once and never kept."""
+
+    def __init__(self, manager, parent=None):
+        super().__init__(parent)
+        self.manager = manager
+        self.setWindowTitle("Sign in to your account")
+        form = QFormLayout()
+        self.url_edit = QLineEdit(manager.url() or str(manager.settings.value("account_url", "")))
+        self.url_edit.setAccessibleName("Account service address")
+        form.addRow("Account service address:", self.url_edit)
+        self.email_edit = QLineEdit(manager.email())
+        self.email_edit.setAccessibleName("Email")
+        form.addRow("Email:", self.email_edit)
+        self.password_edit = QLineEdit()
+        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_edit.setAccessibleName("Password")
+        form.addRow("Password:", self.password_edit)
+        self.message = QLabel("")
+        self.message.setWordWrap(True)
+        self.message.setAccessibleName("Sign in message")
+        buttons = QDialogButtonBox()
+        self.ok_btn = buttons.addButton("Sign In", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton("Cancel", QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.accepted.connect(self.try_sign_in)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout()
+        layout.addLayout(form)
+        layout.addWidget(self.message)
+        layout.addWidget(buttons)
+        self.setLayout(layout)
+        self.password_edit.returnPressed.connect(self.try_sign_in)
+        self.saved_to_windows = True
+
+    def show_message(self, text):
+        announce_accessible(self.message, text)
+
+    def try_sign_in(self):
+        if not self.password_edit.text():
+            self.show_message("Type your password.")
+            self.password_edit.setFocus()
+            return
+        self.ok_btn.setEnabled(False)
+        self.show_message("Signing in. One moment.")
+        url, email, password = self.url_edit.text(), self.email_edit.text(), self.password_edit.text()
+
+        def work():
+            return self.manager.sign_in(url, email, password)
+
+        def done(result, error):
+            self.password_edit.clear()
+            self.ok_btn.setEnabled(True)
+            if error:
+                self.show_message(error)
+                self.password_edit.setFocus()
+                return
+            self.saved_to_windows = bool(result)
+            self.accept()
+        self.manager.run_async(work, done)
+
+
+class AccountTab(QWidget):
+    """Settings, Account: switch sign-in on or off, sign in or out, check the license."""
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.manager = app.account
+        layout = QVBoxLayout()
+        intro = QLabel("An account lets this program fill in your station's live-broadcast details for you, and checks your "
+                       "license. It is off unless you switch it on here. With it off, nothing is sent anywhere, you type the "
+                       "encoder details yourself, and no license is checked. Your password is never saved: only a key for "
+                       "this PC is kept, in Windows Credential Manager.")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        form = QFormLayout()
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Off", "false")
+        self.mode_combo.addItem("On", "true")
+        self.mode_combo.setCurrentIndex(1 if self.manager.enabled() else 0)
+        self.mode_combo.setAccessibleName("Account sign-in")
+        form.addRow("Account sign-in:", self.mode_combo)
+        layout.addLayout(form)
+        self.status_label = QLabel("")
+        self.status_label.setWordWrap(True)
+        self.status_label.setAccessibleName("Account status")
+        layout.addWidget(self.status_label)
+        self.save_btn = QPushButton("Save Account Setting")
+        self.sign_in_btn = QPushButton("Sign In...")
+        self.sign_out_btn = QPushButton("Sign Out")
+        self.check_btn = QPushButton("Check License Now")
+        for btn, handler in ((self.save_btn, self.save), (self.sign_in_btn, self.sign_in), (self.sign_out_btn, self.sign_out),
+                             (self.check_btn, self.check_license)):
+            btn.setStyleSheet(BUTTON_STYLE_CONSOLE)
+            btn.clicked.connect(handler)
+            layout.addWidget(btn)
+        layout.addStretch(1)
+        self.setLayout(layout)
+        self.manager.changed.connect(self.refresh)
+        self.refresh()
+
+    def refresh(self):
+        self.status_label.setText(self.manager.status_text())
+        on = self.manager.enabled()
+        signed = self.manager.signed_in()
+        self.sign_in_btn.setEnabled(on and not signed)
+        self.sign_out_btn.setEnabled(signed)
+        self.check_btn.setEnabled(on and signed)
+
+    def save(self):
+        self.app.settings.setValue("account_enabled", self.mode_combo.currentData())
+        self.refresh()
+        self.app.announce("Account sign-in is on. Choose Sign In to sign in." if self.manager.enabled()
+                          else "Account sign-in is off. The program works as before.")
+        self.manager.changed.emit()
+
+    def sign_in(self):
+        dialog = AccountSignInDialog(self.manager, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            extra = "" if dialog.saved_to_windows else " The key could not be saved in Windows Credential Manager, so you will sign in again next time."
+            self.app.announce(f"Signed in as {self.manager.email()}." + extra)
+        self.refresh()
+        self.sign_in_btn.setFocus()
+
+    def sign_out(self):
+        self.manager.sign_out()
+        self.app.announce("Signed out. This PC no longer has access to the account.")
+        self.refresh()
+
+    def check_license(self):
+        self.app.announce("Checking the license.")
+
+        def done(result, error):
+            ok, message = result if result else (False, error)
+            self.app.announce(message)
+            self.refresh()
+        self.manager.run_async(self.manager.refresh_license, done)
+
+
+
 class EncoderSlot(QObject):
     """
     One simulcast destination. It streams the live program mix to an Icecast
@@ -9066,6 +9666,7 @@ class EncoderSlot(QObject):
         self.source_password = ""
         self.audio_format = "MP3"
         self.bitrate_kbps = "128"
+        self.account_slug = ""             # a station of the signed-in account: its details come from the account service
 
         self.state = "offline"
         self.process = None
@@ -9104,10 +9705,14 @@ class EncoderSlot(QObject):
     # --- persistence ---
     FIELDS = ("stream_name", "protocol", "server_host", "server_port", "mount_point",
               "username", "server_password", "source_password", "audio_format", "bitrate_kbps",
-              "keep_connected", "reconnect_seconds", "reconnect_on_start", "was_live")
+              "keep_connected", "reconnect_seconds", "reconnect_on_start", "was_live", "account_slug")
 
     def to_dict(self):
-        return {name: getattr(self, name) for name in self.FIELDS}
+        data = {name: getattr(self, name) for name in self.FIELDS}
+        if self.account_slug:
+            data["source_password"] = ""           # a password from the account is never written to the settings
+            data["server_password"] = ""
+        return data
 
     def load_dict(self, data):
         for name in self.FIELDS:
@@ -9487,6 +10092,11 @@ class EncoderSlotWidget(QWidget):
         self.protocol_combo.setCurrentText(self.slot.protocol)
         layout.addRow("Protocol:", self.protocol_combo)
 
+        self.account_combo = QComboBox()
+        self.account_combo.setAccessibleName(f"Encoder {self.slot.slot_number} details from")
+        layout.addRow("Details From:", self.account_combo)
+        self.account_row_widget = self.account_combo
+
         self.host_edit = QLineEdit(self.slot.server_host)
         layout.addRow("Host Address:", self.host_edit)
 
@@ -9539,6 +10149,8 @@ class EncoderSlotWidget(QWidget):
         self.encoder_form = layout
         self.protocol_combo.currentTextChanged.connect(self.update_protocol_rows)
         self.update_protocol_rows()
+        self.fill_account_choices()
+        self.account_combo.currentIndexChanged.connect(self.apply_account_mode)
 
         save_btn = QPushButton("Save")
         save_btn.setAccessibleName(f"Save encoder {self.slot.slot_number}")
@@ -9595,6 +10207,37 @@ class EncoderSlotWidget(QWidget):
             except Exception:
                 widget.setVisible(shown)
 
+    def fill_account_choices(self):
+        """'Typed in by hand', plus each station of the signed-in account. The row only shows when account sign-in is on
+        and signed in (or when this encoder already uses an account station)."""
+        account = getattr(self.bank, "account", None)
+        wanted = getattr(self.slot, "account_slug", "")
+        self.account_combo.blockSignals(True)
+        self.account_combo.clear()
+        self.account_combo.addItem("Typed in by hand", "")
+        slugs = list(account.stations) if account is not None else []
+        if wanted and wanted not in slugs:
+            slugs.append(wanted)
+        for slug in slugs:
+            self.account_combo.addItem(f"My account's station: {slug}", slug)
+        index = self.account_combo.findData(wanted)
+        self.account_combo.setCurrentIndex(max(0, index))
+        self.account_combo.blockSignals(False)
+        show = bool(wanted) or (account is not None and account.enabled() and account.signed_in())
+        try:
+            self.encoder_form.setRowVisible(self.account_combo, show)
+        except Exception:
+            self.account_combo.setVisible(show)
+        self.apply_account_mode()
+
+    def apply_account_mode(self, *_args):
+        """With an account station chosen, the details come from the account when streaming starts, so they are not typed."""
+        linked = bool(self.account_combo.currentData())
+        for edit in (self.host_edit, self.port_edit, self.username_edit, self.source_password_edit, self.mount_edit):
+            edit.setEnabled(not linked)
+        if linked:
+            self.source_password_edit.clear()
+
     def refresh_accessible_names(self):
         name = self.slot.stream_name
         self.edit_btn.setAccessibleName(f"Edit {name}")
@@ -9623,8 +10266,10 @@ class EncoderSlotWidget(QWidget):
         self.slot.username = self.username_edit.text().strip() or "source"
         self.slot.audio_format = self.format_combo.currentText()
         self.slot.bitrate_kbps = self.bitrate_edit.text().strip() or "128"
-        self.slot.server_password = self.server_password_edit.text()
-        self.slot.source_password = self.source_password_edit.text()
+        self.slot.account_slug = str(self.account_combo.currentData() or "")
+        if not self.slot.account_slug:
+            self.slot.server_password = self.server_password_edit.text()
+            self.slot.source_password = self.source_password_edit.text()
         self.slot.keep_connected = "true" if self.keep_check.isChecked() else "false"
         self.slot.reconnect_seconds = str(self.reconnect_spin.value())
         self.slot.reconnect_on_start = "true" if self.restart_check.isChecked() else "false"
@@ -9735,13 +10380,31 @@ class EncoderBankWidget(QWidget):
         self.on_status(f"{slot.stream_name} removed.")
         self.on_slot_state_changed(slot, "offline", "removed")
 
+    account = None          # the AccountManager, once the window has made it
+
+    def attach_account(self, account):
+        self.account = account
+        account.changed.connect(lambda: [w.fill_account_choices() for w in self.slot_widgets])
+        for widget in self.slot_widgets:
+            widget.fill_account_choices()
+
     def start_slot(self, slot):
         slot.mixer_ref = self.mixer
         slot.fallback_getter = self.get_fallback_source
         slot.fail_count = 0
         slot.was_live = "true"
         self.save_all()
+        if getattr(slot, "account_slug", "") and self.account is not None:
+            # the details of an account station are fetched first, on a worker thread, and kept in memory only
+            self.on_status(f"{slot.stream_name}: asking your account for the broadcast details.")
+            self.account.fill_slot(slot, lambda ok, message, s=slot: self._start_after_fill(s, ok, message))
+            return
         slot.start(self.mixer, self.get_fallback_source())
+
+    def _start_after_fill(self, slot, ok, message):
+        self.on_status(message)
+        if ok and slot.state == "offline":
+            slot.start(self.mixer, self.get_fallback_source())
 
     def resume_saved(self):
         """After a restart: connect again every stream that is set to, and was live when the program closed."""
@@ -20138,10 +20801,12 @@ class BroadcastingApp(QWidget):
         self.sequence_player.event_provider = lambda: self.event_library.event_at(datetime.now())
         self.scheduler = SchedulerEngine(self.settings, self.on_crossfade_start, self.update_status)
         self.scheduler.on_break_upcoming = self.on_break_upcoming
+        self.account = AccountManager(self.settings)      # off unless switched on under Settings, Account
         self.encoder_bank = EncoderBankWidget(
             self.settings, self.update_status, self.get_current_input_source,
             self.mixer, self.on_encoder_state_changed
         )
+        self.encoder_bank.attach_account(self.account)
         RUN_LOG.write("START", "Step 5: encoders ready.")
         self.recorder = ProgramRecorder(self.settings)
         self.recorder.message.connect(self.update_status)
@@ -20256,6 +20921,7 @@ class BroadcastingApp(QWidget):
         if self.setup_complete() and self.rotation_library.rotations:
             QTimer.singleShot(1500, lambda: self.ensure_hour_playlists(force=True))
         QTimer.singleShot(6000, lambda: None if self.voice_only else self.encoder_bank.resume_saved())
+        QTimer.singleShot(9000, self.refresh_account_license)
         self.report_ready.connect(self.on_library_report_ready)
         QTimer.singleShot(2500, lambda: threading.Thread(target=self.rotation.warm_up, daemon=True).start())
         QTimer.singleShot(8000, self.resume_after_start)
@@ -21895,6 +22561,17 @@ class BroadcastingApp(QWidget):
             self.show_remembered()
         if str(self.settings.value("autoplay_on_boot", "false")).lower() == "true":
             QTimer.singleShot(8000, self.autoplay_after_boot)
+
+    def refresh_account_license(self):
+        """A little after the program starts: gets a fresh license certificate when account sign-in is on. Does nothing when off."""
+        if not (self.account.enabled() and self.account.signed_in()):
+            return
+
+        def done(result, error):
+            ok, message = result if result else (False, error)
+            RUN_LOG.write("ACCOUNT", message)
+            self.account.changed.emit()
+        self.account.run_async(self.account.refresh_license, done)
 
     def remember_automation(self, on):
         """Only the person's own choice is saved, so a restart or a shutdown never changes it."""
@@ -24270,6 +24947,7 @@ class BroadcastingApp(QWidget):
         self.tagging_tab = self.build_tagging_tab()
         self.vt_hour_tab = VoiceTrackHourTab(self)
         self.logo_tab = self.build_logo_tab()
+        self.account_tab = AccountTab(self)
         self.crossfade_tab = self.build_crossfade_tab()
         self.version_tab = self.build_version_tab()
         self.folder_tab = self.build_folder_tab()
@@ -24292,7 +24970,7 @@ class BroadcastingApp(QWidget):
                     ("Voice Track Hour", self.vt_hour_tab),
                     ("Encoders / Simulcast", self.encoder_bank), ("Recording", self.recording_tab),
                     ("Tagging", self.tagging_tab), ("Crossfade", self.crossfade_tab), ("Programming Rules", self.rules_tab), ("Remote Voice Tracking", self.remote_vt_tab), ("Live Takeover", self.live_tab), ("Stations", self.stations_tab), ("Conference Call", self.conference_tab), ("DJ", self.dj_tab), ("Crates", self.crates_tab), ("DJ Schedule", self.dj_schedule_tab), ("Mix Blocks", self.mix_tab), ("Folder Report", self.folder_tab),
-                    ("Logo", self.logo_tab), ("Version", self.version_tab))
+                    ("Account", self.account_tab), ("Logo", self.logo_tab), ("Version", self.version_tab))
         self.section_list = QListWidget()
         self.section_list.setAccessibleName("Settings sections")
         self.section_list.setMaximumWidth(220)
@@ -25969,6 +26647,12 @@ class BroadcastingApp(QWidget):
             self.announce("There is no rotation yet. Make a music category on the Categories page, a rotation on the "
                           "Rotations page, and put it in a schedule on the Schedule page.")
             return
+        allowed, license_message = self.account.gate()      # always allowed unless account sign-in is on
+        if not allowed:
+            self.announce(license_message)
+            return
+        if license_message:
+            self.announce(license_message)
         self.ensure_hour_playlists()
         self.rotation.start()
         self.remember_automation(self.rotation.automation_on)
