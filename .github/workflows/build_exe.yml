@@ -5,6 +5,18 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      release:
+        description: "Publish this build as a release that installed copies update to (only when told to)"
+        type: boolean
+        default: false
+      notes:
+        description: "What changed, in a sentence or two (shown to people before they update)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -125,7 +137,10 @@ jobs:
       - name: Build the installer
         shell: pwsh
         run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" VisionStudio.iss
+          $v = python tools/release_info.py
+          $info = $v | ConvertFrom-Json
+          Write-Host "Version $($info.version) build $($info.build)"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$($info.version)" "/DMyAppVersionInfo=$($info.version_info)" VisionStudio.iss
           Get-ChildItem installer
 
       - name: Upload Installer
@@ -133,3 +148,14 @@ jobs:
         with:
           name: VisionStudio-Installer
           path: installer/VisionStudioSetup.exe
+
+      - name: Publish the release (only when asked for)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release && github.ref == 'refs/heads/main' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VS_UPDATE_KEY: ${{ secrets.VS_UPDATE_KEY }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          pip install cryptography
+          python tools/publish_release.py --installer installer/VisionStudioSetup.exe --repo "${{ github.repository }}"

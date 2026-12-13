@@ -38,7 +38,7 @@ from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QPushButton,
                              QTableWidgetItem, QHeaderView, QKeySequenceEdit, QSpinBox, QDoubleSpinBox,
                              QInputDialog, QGroupBox, QDialog, QDialogButtonBox,
                              QAbstractItemView, QWizard, QWizardPage, QTreeWidget, QTreeWidgetItem,
-                             QMenuBar, QMenu, QSystemTrayIcon, QStackedWidget, QAbstractSpinBox, QPlainTextEdit)
+                             QMenuBar, QMenu, QSystemTrayIcon, QStackedWidget, QAbstractSpinBox, QPlainTextEdit, QProgressDialog)
 from PyQt6.QtCore import QSettings, QUrl, QTimer, Qt, QThread, QObject, pyqtSignal, QPointF, QRectF, QEvent, QStandardPaths, QEventLoop
 from PyQt6.QtGui import QPixmap, QKeySequence, QShortcut, QPainter, QColor, QPen, QBrush, QIcon, QAction, QKeyEvent
 from PyQt6.QtMultimedia import (QMediaDevices, QMediaPlayer, QAudioOutput, QAudioSource,
@@ -9502,6 +9502,225 @@ class AccountManager(QObject):
             if on_ready:
                 on_ready(ok, message)
         self.run_async(work, done)
+
+
+# --- Automatic updates: a signed notice on GitHub says which version is newest; the installer is checked and run quietly ---
+UPDATE_PUBLIC_KEY_HEX = "85c420c42f28195356f44f1ff86885bc61dcf4926a9b3249a00490cae771cc8b"       # only a notice signed with the matching private key (kept as a GitHub secret) is believed
+UPDATE_DEFAULT_URL = "https://github.com/deejaymnunez/VisionStudio/releases/latest/download/latest.json"
+UPDATE_MODES = (("auto", "Install automatically when the program opens"), ("ask", "Tell me and let me choose"), ("off", "Never check"))
+UPDATE_DEFAULT_MODE = "auto"
+UPDATE_MAX_NOTICE = 20000
+UPDATE_MAX_INSTALLER = 1500 * 1024 * 1024
+UPDATE_VERSION_OK = re.compile(r"^[0-9]{1,4}(\.[0-9]{1,4}){1,2}$")
+UPDATE_FILE_OK = re.compile(r"^[A-Za-z0-9._-]{1,80}\.exe$")
+UPDATE_TRUSTED_HOSTS = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
+
+
+def parse_version(text):
+    """'26.1' -> (26, 1, 0). Raises ValueError for anything that is not a version number."""
+    if not UPDATE_VERSION_OK.match(str(text or "")):
+        raise ValueError("not a version number")
+    parts = [int(x) for x in str(text).split(".")]
+    return tuple(parts + [0] * (3 - len(parts)))
+
+
+def update_is_newer(info, local_version=None, local_build=None):
+    """True when the notice describes a newer version, or a newer build of the same version, than this program."""
+    mine = (parse_version(local_version or APP_VERSION), int(BUILD_NUMBER if local_build is None else local_build))
+    return (parse_version(info["version"]), int(info["build"])) > mine
+
+
+def read_update_notice(public_key_hex, notice_bytes, signature_text, allow_http=False):
+    """The notice (a dict) when its signature is good and every field is sane, else None. Never raises."""
+    try:
+        if len(notice_bytes) > UPDATE_MAX_NOTICE:
+            return None
+        sig = bytes.fromhex(str(signature_text or "").strip())
+        if not ed25519_verify(bytes.fromhex(public_key_hex), notice_bytes, sig):
+            return None
+        info = json.loads(notice_bytes.decode("utf-8"))
+        parse_version(info["version"])
+        build = int(info.get("build", 0))
+        url, file_name = str(info["url"]), str(info["file"])
+        sha, size = str(info["sha256"]).lower(), int(info["size"])
+        if build < 0 or not (url.startswith("https://") or (allow_http and url.startswith("http://"))) or not UPDATE_FILE_OK.match(file_name):
+            return None
+        if not re.fullmatch(r"[0-9a-f]{64}", sha) or not 1000 < size <= UPDATE_MAX_INSTALLER:
+            return None
+        return {"version": str(info["version"]), "build": build, "url": url, "file": file_name, "sha256": sha, "size": size,
+                "notes": str(info.get("notes", ""))[:2000]}
+    except Exception:
+        return None
+
+
+def update_url_trusted(url, notice_url):
+    """The installer must come from https, from the same host as the notice or from GitHub's own download hosts."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").lower()
+        notice_host = (urllib.parse.urlsplit(notice_url).hostname or "").lower()
+        return parts.scheme == "https" and bool(host) and (host == notice_host or host in UPDATE_TRUSTED_HOSTS)
+    except Exception:
+        return False
+
+
+def launch_installer_windows(path):
+    """Starts the installer the way Windows wants (it asks permission once). True when it started."""
+    import ctypes
+    params = "/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /RELAUNCH=1"
+    return ctypes.windll.shell32.ShellExecuteW(None, "open", path, params, None, 1) > 32
+
+
+class UpdateManager(QObject):
+    """Looks for a newer version, downloads and checks it, and hands it to the installer. The network work is done by the
+    blocking methods (fetch_notice, download); the window runs them on a worker thread and gets the answer back by signal."""
+    changed = pyqtSignal()
+    _done = pyqtSignal(object, object)
+
+    allow_http = False                  # tests only: lets a local test server stand in for GitHub
+    public_key = UPDATE_PUBLIC_KEY_HEX  # tests only: another key
+
+    def __init__(self, settings, window=None):
+        super().__init__()
+        self.settings = settings
+        self.window = window
+        self.info = None                # the newest notice, when it is newer than this program
+        self.path = ""                  # the checked installer on disk, once downloaded
+        self.status = "Updates have not been checked yet."
+        self.busy = False
+        self.cancel = False
+        self.launcher = launch_installer_windows if sys.platform == "win32" else (lambda path: False)
+        self._done.connect(self._on_done)
+
+    # --- settings ---
+    def mode(self):
+        value = str(self.settings.value("update_mode", UPDATE_DEFAULT_MODE))
+        return value if value in [m for m, _ in UPDATE_MODES] else UPDATE_DEFAULT_MODE
+
+    def url(self):
+        return str(self.settings.value("update_url", "")).strip() or UPDATE_DEFAULT_URL
+
+    def folder(self):
+        return os.path.join(tempfile.gettempdir(), "VisionStudio-update")
+
+    # --- blocking work ---
+    def _get(self, url, limit, timeout=20, progress=None):
+        if not (url.startswith("https://") or (self.allow_http and url.startswith("http://"))):
+            raise ValueError("The update address must start with https://.")
+        request = urllib.request.Request(url, headers={"User-Agent": f"VisionStudio/{APP_VERSION}"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            final = response.geturl()
+            if not (final.startswith("https://") or (self.allow_http and final.startswith("http://"))):
+                raise ValueError("The update server sent the program somewhere that is not https.")
+            data = bytearray()
+            while True:
+                chunk = response.read(1024 * 256)
+                if not chunk:
+                    break
+                data += chunk
+                if self.cancel:
+                    raise InterruptedError("cancelled")
+                if len(data) > limit:
+                    raise ValueError("The update is larger than expected.")
+                if progress:
+                    progress(len(data))
+            return bytes(data)
+
+    def fetch_notice(self):
+        """(notice or None, message). None with an ordinary message means nothing newer. Never raises."""
+        try:
+            notice = self._get(self.url(), UPDATE_MAX_NOTICE)
+            signature = self._get(self.url() + ".sig", 1000).decode("ascii", "replace")
+        except Exception as e:
+            return None, f"Could not check for updates ({type(e).__name__}). Is the PC online?"
+        info = read_update_notice(self.public_key, notice, signature, self.allow_http)
+        if info is None:
+            return None, "The update notice could not be trusted, so it was ignored."
+        if not update_is_newer(info):
+            return None, f"Vision Studio {APP_VERSION} is up to date."
+        if not update_url_trusted(info["url"], self.url()) and not (self.allow_http and info["url"].startswith("http://")):
+            return None, "The update came from a place that is not trusted, so it was ignored."
+        return info, f"Version {info['version']} is available."
+
+    def download(self, info, progress=None):
+        """Downloads and checks the installer. Returns (path or '', message). A file already downloaded and good is reused."""
+        try:
+            os.makedirs(self.folder(), exist_ok=True)
+            dest = os.path.join(self.folder(), f"{info['version']}-{info['build']}-{info['file']}")
+            for old in os.listdir(self.folder()):                      # leftovers of earlier versions
+                if os.path.join(self.folder(), old) != dest and (old.endswith(".exe") or old.endswith(".part")):
+                    try:
+                        os.remove(os.path.join(self.folder(), old))
+                    except OSError:
+                        pass
+
+            def good(path):
+                if not os.path.isfile(path) or os.path.getsize(path) != info["size"]:
+                    return False
+                digest = hashlib.sha256()
+                with open(path, "rb") as fh:
+                    for block in iter(lambda: fh.read(1024 * 1024), b""):
+                        digest.update(block)
+                return digest.hexdigest() == info["sha256"]
+            if good(dest):
+                return dest, "The update was already downloaded and checked."
+            if not (info["url"].startswith("https://") or (self.allow_http and info["url"].startswith("http://"))):
+                return "", "The update address is not https."
+            data = self._get(info["url"], info["size"] + 1, timeout=60, progress=(lambda n: progress(n, info["size"])) if progress else None)
+            if len(data) != info["size"] or hashlib.sha256(data).hexdigest() != info["sha256"]:
+                return "", "The download did not match its checksum, so it was thrown away."
+            part = dest + ".part"
+            with open(part, "wb") as fh:
+                fh.write(data)
+            os.replace(part, dest)
+            return dest, "The update was downloaded and checked."
+        except InterruptedError:
+            return "", "The download was cancelled."
+        except ValueError:
+            return "", "The download was larger than announced, so it was stopped and thrown away."
+        except Exception as e:
+            return "", f"The update could not be downloaded ({type(e).__name__})."
+
+    def run_installer(self, path):
+        """True when the installer started. The program should then close so the installer can replace it."""
+        try:
+            return bool(self.launcher(path))
+        except Exception as e:
+            RUN_LOG.write("UPDATE", f"The installer could not be started: {type(e).__name__}: {e}")
+            return False
+
+    # --- background check, answered by a signal ---
+    def check_async(self):
+        if self.busy:
+            return
+        self.busy = True
+        self.status = "Checking for updates..."
+        self.changed.emit()
+        threading.Thread(target=lambda: self._done.emit(*self.fetch_notice()), daemon=True).start()
+
+    def _on_done(self, info, message):
+        self.busy = False
+        self.info = info
+        self.status = message
+        if info is None:
+            self.path = ""
+        RUN_LOG.write("UPDATE", message)
+        self.changed.emit()
+
+
+class UpdateDownloader(QThread):
+    """Downloads and checks the installer without freezing the window."""
+    progress = pyqtSignal(int, int)
+    result = pyqtSignal(str, str)
+
+    def __init__(self, manager, info):
+        super().__init__()
+        self.manager, self.info = manager, info
+
+    def run(self):
+        self.manager.cancel = False
+        path, message = self.manager.download(self.info, lambda done, total: self.progress.emit(done, total))
+        self.result.emit(path, message)
 
 
 class AccountSignInDialog(QDialog):
@@ -20889,6 +21108,10 @@ class BroadcastingApp(QWidget):
         self.scheduler = SchedulerEngine(self.settings, self.on_crossfade_start, self.update_status)
         self.scheduler.on_break_upcoming = self.on_break_upcoming
         self.account = AccountManager(self.settings)      # off unless switched on under Settings, Account
+        self.updates = UpdateManager(self.settings, self)  # looks for a newer version when the program opens (Settings, Version)
+        self._update_flow = None
+        self._update_thread = None
+        self.updates.changed.connect(self.on_updates_changed)
         self.encoder_bank = EncoderBankWidget(
             self.settings, self.update_status, self.get_current_input_source,
             self.mixer, self.on_encoder_state_changed
@@ -21009,6 +21232,8 @@ class BroadcastingApp(QWidget):
             QTimer.singleShot(1500, lambda: self.ensure_hour_playlists(force=True))
         QTimer.singleShot(6000, lambda: None if self.voice_only else self.encoder_bank.resume_saved())
         QTimer.singleShot(9000, self.refresh_account_license)
+        if not STATION_CHILD:
+            QTimer.singleShot(12000, self.check_updates_on_launch)
         self.report_ready.connect(self.on_library_report_ready)
         QTimer.singleShot(2500, lambda: threading.Thread(target=self.rotation.warm_up, daemon=True).start())
         QTimer.singleShot(8000, self.resume_after_start)
@@ -22649,6 +22874,143 @@ class BroadcastingApp(QWidget):
         if str(self.settings.value("autoplay_on_boot", "false")).lower() == "true":
             QTimer.singleShot(8000, self.autoplay_after_boot)
 
+    # --- automatic updates ---
+    def update_on_air(self):
+        """True while audio is playing, an encoder is live or a recording runs: an update must never interrupt that."""
+        try:
+            return bool(self.audio_is_playing() or self.live_encoder_count() or self.recorder.recording)
+        except Exception:
+            return True
+
+    def check_updates_on_launch(self):
+        if STATION_CHILD or self.updates.mode() == "off":
+            return
+        self._update_flow = "launch"
+        self.updates.check_async()
+
+    def check_updates_now(self):
+        self._update_flow = "manual"
+        self.updates.check_async()
+
+    def on_updates_changed(self):
+        """The Version page shows the latest word; when a check has just finished the next step follows."""
+        try:
+            self.refresh_version_updates()
+        except Exception:
+            pass
+        flow = self._update_flow
+        if self.updates.busy or flow is None:
+            return
+        self._update_flow = None
+        info = self.updates.info
+        if info is None:
+            if flow == "manual":
+                self.announce(self.updates.status)
+            return
+        mode = self.updates.mode()
+        started_by_windows = ("--startup" in sys.argv or "--tray" in sys.argv)
+        if flow == "manual":
+            self.offer_update(info)
+        elif mode == "ask":
+            if started_by_windows:
+                self.update_status(f"Version {info['version']} is available. Choose Settings, Version, Install update when you are ready.")
+            else:
+                self.offer_update(info)
+        elif mode == "auto":
+            if started_by_windows:
+                # Nobody is here to answer the permission box, so only fetch it; it installs when the program is opened by hand.
+                self.update_status(f"Version {info['version']} is available. It installs the next time you open Vision Studio yourself.")
+                self.start_update_download(info, install_after=False)
+            elif self.update_on_air():
+                self.update_status(f"Version {info['version']} is available. It will not interrupt the broadcast: choose Settings, Version, Install update when you can stop.")
+            else:
+                self.start_update_download(info, install_after=True)
+
+    def offer_update(self, info):
+        text = f"Version {info['version']} of Vision Studio is available. You have {APP_VERSION}."
+        if info["notes"]:
+            text += "\n\n" + info["notes"]
+        text += "\n\nInstall it now? The program closes and opens again by itself."
+        box = QMessageBox(self)
+        box.setWindowTitle("Vision Studio update")
+        box.setText(text)
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.Yes)
+        if box.exec() == QMessageBox.StandardButton.Yes:
+            self.install_update_now()
+
+    def install_update_now(self):
+        """The Install update button, and the Yes in the offer. Asks first when something is on the air."""
+        info = self.updates.info
+        if not info:
+            self.announce("There is no update to install. Choose Check for updates now first.")
+            return
+        if self.update_on_air():
+            box = QMessageBox(self)
+            box.setWindowTitle("Install the update?")
+            box.setText("Audio is playing or an encoder is live. Installing closes Vision Studio and takes this station off the air for a minute. Install anyway?")
+            box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            box.setDefaultButton(QMessageBox.StandardButton.No)
+            if box.exec() != QMessageBox.StandardButton.Yes:
+                return
+        self.start_update_download(info, install_after=True)
+
+    def start_update_download(self, info, install_after):
+        if self._update_thread is not None and self._update_thread.isRunning():
+            return
+        dialog = None
+        if install_after:
+            dialog = QProgressDialog(f"Downloading Vision Studio {info['version']}...", "Cancel", 0, 100, self)
+            dialog.setWindowTitle("Updating Vision Studio")
+            dialog.setAccessibleName(f"Downloading Vision Studio {info['version']}")
+            dialog.setMinimumDuration(0)
+            dialog.setAutoClose(False)
+            dialog.setAutoReset(False)
+            dialog.setValue(0)
+            dialog.canceled.connect(lambda: setattr(self.updates, "cancel", True))
+        thread = UpdateDownloader(self.updates, info)
+        if dialog is not None:
+            def show_progress(done, total):
+                dialog.setValue(min(99, int(100 * done / max(1, total))))
+                dialog.setLabelText(f"Downloading Vision Studio {info['version']}: {done // 1048576} of {max(1, total // 1048576)} MB")
+            thread.progress.connect(show_progress)
+        thread.result.connect(lambda path, message: self.update_downloaded(dialog, path, message, info, install_after))
+        self._update_thread = thread
+        self.announce(f"Downloading Vision Studio {info['version']}.") if install_after else None
+        thread.start()
+
+    def update_downloaded(self, dialog, path, message, info, install_after):
+        if dialog is not None:
+            dialog.close()
+        RUN_LOG.write("UPDATE", message)
+        if not path:
+            self.announce(message)
+            return
+        self.updates.path = path
+        self.updates.changed.emit()
+        if not install_after:
+            self.update_status(f"Version {info['version']} was downloaded and checked. It installs when you open Vision Studio yourself.")
+            return
+        if self.update_on_air():
+            self.announce(f"Version {info['version']} is ready, but audio started playing, so it was not installed. Choose Settings, Version, Install update when you can stop.")
+            return
+        self.announce(f"Installing Vision Studio {info['version']}. Allow the change when Windows asks. The program closes and opens again by itself.")
+        if self.updates.run_installer(path):
+            RUN_LOG.write("UPDATE", f"Installer for version {info['version']} started; closing the program.")
+            self.exit_program()
+        else:
+            self.announce("The installer did not start, perhaps because the permission was refused. The update stays downloaded: choose Settings, Version, Install update to try again.")
+
+    def refresh_version_updates(self):
+        label = getattr(self, "update_status_label", None)
+        if label is None:
+            return
+        text = "Update status: " + self.updates.status
+        label.setText(text)
+        label.setAccessibleName(text)
+        self.update_check_button.setEnabled(not self.updates.busy)
+        self.update_install_button.setEnabled(self.updates.info is not None and not self.updates.busy)
+
     def refresh_account_license(self):
         """A little after the program starts: gets a fresh license certificate when account sign-in is on. Does nothing when off."""
         if not (self.account.enabled() and self.account.signed_in()):
@@ -23593,8 +23955,55 @@ class BroadcastingApp(QWidget):
             label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)      # so a screen reader can land on each line
             label.setStyleSheet(f"color: {COLOR_TEXT_BRIGHT}; font-size: 16px;")
             layout.addWidget(label)
+        heading = QLabel("Updates")
+        heading.setStyleSheet(f"color: {COLOR_TEXT_BRIGHT}; font-size: 16px; font-weight: bold;")
+        layout.addWidget(heading)
+        self.update_status_label = QLabel("")
+        self.update_status_label.setWordWrap(True)
+        self.update_status_label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.update_status_label.setStyleSheet(f"color: {COLOR_TEXT_BRIGHT};")
+        layout.addWidget(self.update_status_label)
+        row = QHBoxLayout()
+        mode_label = QLabel("When a new version is available:")
+        self.update_mode_combo = QComboBox()
+        self.update_mode_combo.setAccessibleName("When a new version is available")
+        for key, text in UPDATE_MODES:
+            self.update_mode_combo.addItem(text, key)
+        self.update_mode_combo.setCurrentIndex(max(0, self.update_mode_combo.findData(self.updates.mode())))
+        self.update_mode_combo.currentIndexChanged.connect(
+            lambda _i: self.settings.setValue("update_mode", self.update_mode_combo.currentData()))
+        mode_label.setBuddy(self.update_mode_combo)
+        row.addWidget(mode_label)
+        row.addWidget(self.update_mode_combo, 1)
+        layout.addLayout(row)
+        self.update_check_button = QPushButton("Check for updates now")
+        self.update_check_button.clicked.connect(self.check_updates_now)
+        layout.addWidget(self.update_check_button)
+        self.update_install_button = QPushButton("Install update")
+        self.update_install_button.setEnabled(False)
+        self.update_install_button.clicked.connect(self.install_update_now)
+        layout.addWidget(self.update_install_button)
+        row2 = QHBoxLayout()
+        url_label = QLabel("Update address:")
+        self.update_url_edit = QLineEdit(str(self.settings.value("update_url", "")))
+        self.update_url_edit.setPlaceholderText(UPDATE_DEFAULT_URL)
+        self.update_url_edit.setAccessibleName("Update address. Leave empty for the usual one.")
+        self.update_url_edit.editingFinished.connect(
+            lambda: self.settings.setValue("update_url", self.update_url_edit.text().strip()))
+        url_label.setBuddy(self.update_url_edit)
+        row2.addWidget(url_label)
+        row2.addWidget(self.update_url_edit, 1)
+        layout.addLayout(row2)
+        note = QLabel("Updates are only installed when they carry the signature of Vision Studio's maker. "
+                      "Nothing is installed while audio is playing or an encoder is live, "
+                      "and a program started by Windows at log-in only downloads, then installs when you open it yourself.")
+        note.setWordWrap(True)
+        note.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        note.setAccessibleName(note.text())
+        layout.addWidget(note)
         layout.addStretch(1)
         page.setLayout(layout)
+        self.refresh_version_updates()
         return page
 
     def focus_settings_content(self):

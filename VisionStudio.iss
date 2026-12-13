@@ -2,7 +2,13 @@
 ; Build with:  ISCC.exe VisionStudio.iss   (after PyInstaller has produced dist\VisionStudio.exe)
 
 #define MyAppName "Vision Studio"
-#define MyAppVersion "26.0"
+; The build workflow passes the real numbers with /DMyAppVersion=26.1 /DMyAppVersionInfo=26.1.0.3; these are only the fallback.
+#ifndef MyAppVersion
+  #define MyAppVersion "26.0"
+#endif
+#ifndef MyAppVersionInfo
+  #define MyAppVersionInfo "26.0.0.1"
+#endif
 #define MyAppPublisher "Vision Records"
 #define MyAppExeName "VisionStudio.exe"
 
@@ -10,7 +16,7 @@
 AppId={{8D2F5B1A-3C47-4E6A-9B10-5F7A2C9E4D31}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-VersionInfoVersion=26.0.0.1
+VersionInfoVersion={#MyAppVersionInfo}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf32}\{#MyAppName}
 DefaultGroupName={#MyAppName}
@@ -66,6 +72,8 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 [Run]
 ; Launches the app right after install. Folders are then chosen in the Settings tab.
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+; An update started by the program itself runs silently with /RELAUNCH=1 and opens the program again when it is done.
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser; Check: RelaunchRequested
 
 [Code]
 { Earlier builds kept playlists in Documents\VisionStudio\Playlists. On install they are moved to the
@@ -99,6 +107,11 @@ begin
     end;
   end;
   DelTree(OldRoot, True, True, True);
+end;
+
+function RelaunchRequested(): Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
