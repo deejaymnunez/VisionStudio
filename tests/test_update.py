@@ -43,7 +43,7 @@ def keypair():
     return key, key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
 
 
-def notice(vs, key, installer, version="26.1", build=0, url="https://github.com/x/y/releases/download/v26.1/VisionStudioSetup.exe", **over):
+def notice(vs, key, installer, version="99.1", build=0, url="https://github.com/x/y/releases/download/v26.1/VisionStudioSetup.exe", **over):
     info = {"version": version, "build": build, "url": url, "file": "VisionStudioSetup.exe",
             "sha256": hashlib.sha256(installer).hexdigest(), "size": len(installer), "notes": "Fixes and improvements."}
     info.update(over)
@@ -68,7 +68,7 @@ def test_only_a_notice_with_a_good_signature_and_sane_fields_is_believed(vs):
     key, pub = keypair()
     body, sig = notice(vs, key, b"x" * 2000)
     good = vs.read_update_notice(pub, body, sig)
-    assert good["version"] == "26.1" and good["size"] == 2000
+    assert good["version"] == "99.1" and good["size"] == 2000
     assert vs.read_update_notice(pub, body + b" ", sig) is None                  # changed after signing
     assert vs.read_update_notice(pub, body, sig[:-2] + "00") is None
     assert vs.read_update_notice("00" * 32, body, sig) is None                   # someone else's key
@@ -124,12 +124,12 @@ def test_check_download_and_hand_over(vs, server):
     key, pub = keypair()
     installer = os.urandom(300000)
     m = manager(vs, tmp_path, base, pub)
-    publish(vs, tmp_path, base, key, installer, version="26.0", build=0)
+    publish(vs, tmp_path, base, key, installer, version=vs.APP_VERSION, build=vs.BUILD_NUMBER)
     info, msg = m.fetch_notice()
     assert info is None and "up to date" in msg
     publish(vs, tmp_path, base, key, installer)
     info, msg = m.fetch_notice()
-    assert info["version"] == "26.1" and "available" in msg
+    assert info["version"] == "99.1" and "available" in msg
     seen = []
     path, msg = m.download(info, lambda done, total: seen.append((done, total)))
     assert path and open(path, "rb").read() == installer and seen and seen[-1][0] == len(installer) and "checked" in msg
@@ -153,7 +153,7 @@ def test_a_changed_installer_a_bad_signature_and_a_silent_server_install_nothing
     info, _ = m.fetch_notice()
     (tmp_path / "VisionStudioSetup.exe").write_bytes(installer[:-1] + bytes([installer[-1] ^ 1]))      # same size, one bit changed
     path, msg = m.download(info)
-    assert path == "" and "checksum" in msg and not os.path.exists(os.path.join(m.folder(), "26.1-0-VisionStudioSetup.exe"))
+    assert path == "" and "checksum" in msg and not os.path.exists(os.path.join(m.folder(), "99.1-0-VisionStudioSetup.exe"))
     (tmp_path / "VisionStudioSetup.exe").write_bytes(installer + b"more")
     path, msg = m.download(info)
     assert path == "" and "larger" in msg
@@ -202,7 +202,7 @@ def flow(vs, qapp, window, monkeypatch):
     monkeypatch.setattr(window, "exit_program", lambda: calls["exit"].append(1))
     monkeypatch.setattr(sys, "argv", ["VisionStudio.py"])
     window.updates.busy = False
-    info = {"version": "26.1", "build": 0, "url": "https://github.com/x", "file": "a.exe", "sha256": "0" * 64, "size": 5000, "notes": "n"}
+    info = {"version": "99.1", "build": 0, "url": "https://github.com/x", "file": "a.exe", "sha256": "0" * 64, "size": 5000, "notes": "n"}
     def found(mode, on_air=False, startup=False, how="launch"):
         window.settings.setValue("update_mode", mode)
         monkeypatch.setattr(window, "update_on_air", lambda: on_air)
@@ -226,11 +226,11 @@ def test_automatic_installs_only_when_someone_opened_the_program_and_nothing_is_
 def test_ask_mode_offers_and_manual_checks_always_offer(vs, window, flow):
     calls, found, info = flow
     found("ask")
-    assert calls["offer"] == ["26.1"] and not calls["download"]
+    assert calls["offer"] == ["99.1"] and not calls["download"]
     found("ask", startup=True)
-    assert calls["offer"] == ["26.1"] and "Install update" in calls["status"][-1]
+    assert calls["offer"] == ["99.1"] and "Install update" in calls["status"][-1]
     found("off", how="manual")
-    assert calls["offer"] == ["26.1", "26.1"]
+    assert calls["offer"] == ["99.1", "99.1"]
     found("auto")                                                                  # restore the default for later tests
 
 
