@@ -272,7 +272,7 @@ def get_layouts_folder():
 
 
 APP_VERSION = "26.1"             # the release number; changes only when Luis names a new one (26.1, 26.2 ... 27.0)
-BUILD_NUMBER = 1                  # goes up by one with every update; starts again at 1 with a new version
+BUILD_NUMBER = 2                  # goes up by one with every update; starts again at 1 with a new version
 BUILD_DATE = "2026-12-13"         # the day this build was made
 BUILD_ID = f"{BUILD_DATE}.{BUILD_NUMBER}"      # kept for the log
 
@@ -9045,13 +9045,14 @@ def write_audio_file(path, audio, sr=MIX_SR, bitrate="256k"):
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# Account sign-in and license check. Sign-in is always on: there is no switch. A person who has not signed in yet can
-# still use the program, and is reminded to sign in under Settings, Account. Whether a license is enforced is decided
-# by the account service (its Settings, License enforcement), and LICENSE_REQUIRED below.
+# Account sign-in and license check. Sign-in is always on: there is no switch. Automation cannot start until
+# the person has signed in (LICENSE_REQUIRED below); whether the license itself is checked is decided by the account
+# service (its Settings, License enforcement).
 # ---------------------------------------------------------------------------
 
-# Set when a release should require a license whatever the setting says. Left False while the program is tested.
-LICENSE_REQUIRED = False
+# True: automation cannot start until the person has signed in to an account whose license is good (the beta is official).
+# Changes only when Luis says so. A show already on the air is never stopped.
+LICENSE_REQUIRED = True
 # The account service's public license key (hex). Empty during testing: the program then remembers the key the
 # service gives at sign-in. A public key is safe to keep in the repo; the private key never leaves the server.
 LICENSE_PUBLIC_KEY_HEX = ""
@@ -9342,7 +9343,7 @@ class AccountManager(QObject):
 
     def status_text(self):
         if not self.signed_in():
-            return "You are not signed in. Choose Sign In and type your email or username and your password."
+            return "You are not signed in, so automation will not start. Choose Sign In and type your email or username and your password."
         text = f"Signed in as {self.email()}."
         data = self.certificate_data()
         if data is None:
@@ -9793,7 +9794,7 @@ class AccountTab(QWidget):
         self.manager = app.account
         layout = QVBoxLayout()
         intro = QLabel("Sign in with your Sonvista account. It lets this program fill in your station's live-broadcast "
-                       "details for you, and checks your license. You can use the program before you sign in, but please "
+                       "details for you, and checks your license. Automation will not start until you "
                        "sign in here. Your password is never saved: only a key for this PC is kept, in Windows Credential Manager.")
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -22997,7 +22998,7 @@ class BroadcastingApp(QWidget):
         """A little after the program starts: gets a fresh license certificate when signed in. When not signed in, says so."""
         if not self.account.signed_in():
             if not STATION_CHILD:
-                self.announce("You are not signed in to your account. Open Settings, Account, and choose Sign In.")
+                self.announce("You are not signed in. Automation will not start until you sign in: open Settings, Account, and choose Sign In.")
             return
 
         def done(result, error):
@@ -27127,7 +27128,7 @@ class BroadcastingApp(QWidget):
             self.announce("There is no rotation yet. Make a music category on the Categories page, a rotation on the "
                           "Rotations page, and put it in a schedule on the Schedule page.")
             return
-        allowed, license_message = self.account.gate()      # always allowed unless account sign-in is on
+        allowed, license_message = self.account.gate()      # refused unless signed in with a good license (LICENSE_REQUIRED)
         if not allowed:
             self.announce(license_message)
             return

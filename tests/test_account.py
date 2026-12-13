@@ -98,15 +98,16 @@ def test_account_address_rules(vs):
     assert n("http://127.0.0.1:8090") == "http://127.0.0.1:8090" and n("") == "" and n("ftp://x.example.com") == ""
 
 
-def test_sign_in_is_always_on_but_not_signed_in_still_runs(vs, qapp, settings):
+def test_sign_in_is_always_on_and_required_to_start(vs, qapp, settings):
+    assert vs.LICENSE_REQUIRED is True                            # the shipped build: no license, no automation
     account = vs.AccountManager(settings)
     assert account.enabled() is True and not account.signed_in()
     assert account.url() == vs.DEFAULT_ACCOUNT_URL == "https://accounts.sonvista.com"      # filled in for the person
     allowed, message = account.decide()
-    assert allowed is True and "not signed in" in message.lower() and "Settings, Account" in message
-    assert account.gate()[0] is True                              # nobody is refused just for not being signed in yet
+    assert allowed is False and "Sign in" in message and "Settings, Account" in message
+    assert account.gate()[0] is False                             # not signed in: automation does not start
     settings.setValue("account_enabled", "false")                 # an old switch is ignored
-    assert account.enabled() is True
+    assert account.enabled() is True and account.gate()[0] is False
     assert "not signed in" in account.status_text().lower()
     settings.setValue("account_url", "https://accounts.example.com")
     assert account.url() == "https://accounts.example.com"        # a chosen address wins
@@ -366,9 +367,12 @@ def test_whole_program_has_the_account_page_and_the_gate(vs, qapp, window, monke
     monkeypatch.setattr(window.rotation, "start", lambda: started.append(1))
     monkeypatch.setattr(window, "ensure_hour_playlists", lambda: None)
     monkeypatch.setattr(window.rotation_library, "rotations", [object()])
-    window.start_rotation()                                      # not signed in yet: it still starts, with a reminder
-    assert started == [1] and len(said) == 1 and "not signed in" in said[0].lower() and "Settings, Account" in said[0]
+    window.start_rotation()                                      # not signed in: nothing starts, the person is told
+    assert started == [] and len(said) == 1 and "sign in" in said[0].lower() and "Settings, Account" in said[0]
     said.clear()
+    monkeypatch.setattr(window.account, "gate", lambda: (True, ""))
+    window.start_rotation()                                      # signed in with a good license: starts
+    assert started == [1] and said == []
     monkeypatch.setattr(window.account, "gate", lambda: (False, "This account has no active license."))
     window.start_rotation()                                      # refused: nothing starts, the person is told why
     assert started == [1] and said == ["This account has no active license."]
