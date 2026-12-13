@@ -9045,8 +9045,9 @@ def write_audio_file(path, audio, sr=MIX_SR, bitrate="256k"):
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# Account sign-in and license check. Everything here is OFF unless "Account sign-in" is switched on under
-# Settings, Account. With it off the program never contacts the account service and never checks a license.
+# Account sign-in and license check. Sign-in is always on: there is no switch. A person who has not signed in yet can
+# still use the program, and is reminded to sign in under Settings, Account. Whether a license is enforced is decided
+# by the account service (its Settings, License enforcement), and LICENSE_REQUIRED below.
 # ---------------------------------------------------------------------------
 
 # Set when a release should require a license whatever the setting says. Left False while the program is tested.
@@ -9055,6 +9056,7 @@ LICENSE_REQUIRED = False
 # service gives at sign-in. A public key is safe to keep in the repo; the private key never leaves the server.
 LICENSE_PUBLIC_KEY_HEX = ""
 ACCOUNT_TIMEOUT = 8
+DEFAULT_ACCOUNT_URL = "https://accounts.sonvista.com"      # a public address, filled in at sign-in; it can be changed there
 ACCOUNT_WARN_SECONDS = 3 * 86400
 
 # --- Ed25519 (RFC 8032), the same code the account service uses to sign certificates ---
@@ -9314,10 +9316,10 @@ class AccountManager(QObject):
 
     # --- settings ---
     def enabled(self):
-        return str(self.settings.value("account_enabled", "false")).lower() == "true"
+        return True                       # sign-in is always on; an old "account_enabled" setting is ignored
 
     def url(self):
-        return normalize_account_url(str(self.settings.value("account_url", "")))
+        return normalize_account_url(str(self.settings.value("account_url", ""))) or DEFAULT_ACCOUNT_URL
 
     def email(self):
         return str(self.settings.value("account_email", ""))
@@ -9339,10 +9341,8 @@ class AccountManager(QObject):
         return LICENSE_PUBLIC_KEY_HEX or str(self.settings.value("account_public_key", ""))
 
     def status_text(self):
-        if not self.enabled():
-            return "Account sign-in is off. The program works as before."
         if not self.signed_in():
-            return "Account sign-in is on, but you are not signed in."
+            return "You are not signed in. Choose Sign In and type your email or username and your password."
         text = f"Signed in as {self.email()}."
         data = self.certificate_data()
         if data is None:
@@ -9731,7 +9731,7 @@ class AccountSignInDialog(QDialog):
         self.manager = manager
         self.setWindowTitle("Sign in to your account")
         form = QFormLayout()
-        self.url_edit = QLineEdit(manager.url() or str(manager.settings.value("account_url", "")))
+        self.url_edit = QLineEdit(manager.url())
         self.url_edit.setAccessibleName("Account service address")
         form.addRow("Account service address:", self.url_edit)
         self.email_edit = QLineEdit(manager.email())
@@ -9785,36 +9785,26 @@ class AccountSignInDialog(QDialog):
 
 
 class AccountTab(QWidget):
-    """Settings, Account: switch sign-in on or off, sign in or out, check the license."""
+    """Settings, Account: sign in or out, check the license."""
 
     def __init__(self, app):
         super().__init__()
         self.app = app
         self.manager = app.account
         layout = QVBoxLayout()
-        intro = QLabel("An account lets this program fill in your station's live-broadcast details for you, and checks your "
-                       "license. It is off unless you switch it on here. With it off, nothing is sent anywhere, you type the "
-                       "encoder details yourself, and no license is checked. Your password is never saved: only a key for "
-                       "this PC is kept, in Windows Credential Manager.")
+        intro = QLabel("Sign in with your Sonvista account. It lets this program fill in your station's live-broadcast "
+                       "details for you, and checks your license. You can use the program before you sign in, but please "
+                       "sign in here. Your password is never saved: only a key for this PC is kept, in Windows Credential Manager.")
         intro.setWordWrap(True)
         layout.addWidget(intro)
-        form = QFormLayout()
-        self.mode_combo = QComboBox()
-        self.mode_combo.addItem("Off", "false")
-        self.mode_combo.addItem("On", "true")
-        self.mode_combo.setCurrentIndex(1 if self.manager.enabled() else 0)
-        self.mode_combo.setAccessibleName("Account sign-in")
-        form.addRow("Account sign-in:", self.mode_combo)
-        layout.addLayout(form)
         self.status_label = QLabel("")
         self.status_label.setWordWrap(True)
         self.status_label.setAccessibleName("Account status")
         layout.addWidget(self.status_label)
-        self.save_btn = QPushButton("Save Account Setting")
         self.sign_in_btn = QPushButton("Sign In...")
         self.sign_out_btn = QPushButton("Sign Out")
         self.check_btn = QPushButton("Check License Now")
-        for btn, handler in ((self.save_btn, self.save), (self.sign_in_btn, self.sign_in), (self.sign_out_btn, self.sign_out),
+        for btn, handler in ((self.sign_in_btn, self.sign_in), (self.sign_out_btn, self.sign_out),
                              (self.check_btn, self.check_license)):
             btn.setStyleSheet(BUTTON_STYLE_CONSOLE)
             btn.clicked.connect(handler)
@@ -9826,18 +9816,10 @@ class AccountTab(QWidget):
 
     def refresh(self):
         self.status_label.setText(self.manager.status_text())
-        on = self.manager.enabled()
         signed = self.manager.signed_in()
-        self.sign_in_btn.setEnabled(on and not signed)
+        self.sign_in_btn.setEnabled(not signed)
         self.sign_out_btn.setEnabled(signed)
-        self.check_btn.setEnabled(on and signed)
-
-    def save(self):
-        self.app.settings.setValue("account_enabled", self.mode_combo.currentData())
-        self.refresh()
-        self.app.announce("Account sign-in is on. Choose Sign In to sign in." if self.manager.enabled()
-                          else "Account sign-in is off. The program works as before.")
-        self.manager.changed.emit()
+        self.check_btn.setEnabled(signed)
 
     def sign_in(self):
         dialog = AccountSignInDialog(self.manager, self)
@@ -21107,7 +21089,7 @@ class BroadcastingApp(QWidget):
         self.sequence_player.event_provider = lambda: self.event_library.event_at(datetime.now())
         self.scheduler = SchedulerEngine(self.settings, self.on_crossfade_start, self.update_status)
         self.scheduler.on_break_upcoming = self.on_break_upcoming
-        self.account = AccountManager(self.settings)      # off unless switched on under Settings, Account
+        self.account = AccountManager(self.settings)      # sign-in is always on; sign in under Settings, Account
         self.updates = UpdateManager(self.settings, self)  # looks for a newer version when the program opens (Settings, Version)
         self._update_flow = None
         self._update_thread = None
@@ -23012,8 +22994,10 @@ class BroadcastingApp(QWidget):
         self.update_install_button.setEnabled(self.updates.info is not None and not self.updates.busy)
 
     def refresh_account_license(self):
-        """A little after the program starts: gets a fresh license certificate when account sign-in is on. Does nothing when off."""
-        if not (self.account.enabled() and self.account.signed_in()):
+        """A little after the program starts: gets a fresh license certificate when signed in. When not signed in, says so."""
+        if not self.account.signed_in():
+            if not STATION_CHILD:
+                self.announce("You are not signed in to your account. Open Settings, Account, and choose Sign In.")
             return
 
         def done(result, error):
