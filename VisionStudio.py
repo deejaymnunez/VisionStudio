@@ -272,8 +272,8 @@ def get_layouts_folder():
 
 
 APP_VERSION = "26.1"             # the release number; changes only when Luis names a new one (26.1, 26.2 ... 27.0)
-BUILD_NUMBER = 0                  # goes up by one with every update; starts again at 1 with a new version
-BUILD_DATE = "2026-12-12"         # the day this build was made
+BUILD_NUMBER = 1                  # goes up by one with every update; starts again at 1 with a new version
+BUILD_DATE = "2026-12-13"         # the day this build was made
 BUILD_ID = f"{BUILD_DATE}.{BUILD_NUMBER}"      # kept for the log
 
 
