@@ -306,3 +306,32 @@ def test_release_tools_make_a_notice_the_program_accepts(vs, tmp_path, monkeypat
     iss = open(os.path.join(ROOT, "VisionStudio.iss")).read()
     assert "RelaunchRequested" in iss and "/RELAUNCH=1" in __import__("inspect").getsource(vs.launch_installer_windows)
     assert "#ifndef MyAppVersion" in iss
+
+
+def test_a_notice_signed_by_either_trusted_key_is_believed_and_nobody_else(vs):
+    ed = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.ed25519")
+    from cryptography.hazmat.primitives import serialization
+
+    def make(seed_byte):
+        key = ed.Ed25519PrivateKey.from_private_bytes(bytes([seed_byte]) * 32)
+        return key, key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+
+    first, first_pub = make(1)
+    second, second_pub = make(2)
+    stranger, _ = make(3)
+    installer = b"z" * 2000
+    for signer, expected in ((first, True), (second, True), (stranger, False)):
+        body, sig = notice(vs, signer, installer)
+        got = vs.read_update_notice((first_pub, second_pub), body, sig, allow_http=True)
+        assert (got is not None) == expected
+    body, sig = notice(vs, second, installer)
+    assert vs.read_update_notice(first_pub, body, sig, allow_http=True) is None          # a single key given as text still works the old way
+    assert vs.read_update_notice(second_pub, body, sig, allow_http=True) is not None
+
+
+def test_the_program_keeps_trusting_the_original_signing_key_and_knows_a_second_one(vs):
+    keys = vs.UPDATE_PUBLIC_KEYS
+    assert keys[0] == "85c420c42f28195356f44f1ff86885bc61dcf4926a9b3249a00490cae771cc8b"      # installed copies depend on this one: never remove it
+    assert len(keys) == 2 and keys[0] != keys[1]
+    assert all(len(k) == 64 and bytes.fromhex(k) for k in keys)
+    assert vs.UpdateManager.public_key == keys

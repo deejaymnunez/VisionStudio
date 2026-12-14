@@ -9506,7 +9506,9 @@ class AccountManager(QObject):
 
 
 # --- Automatic updates: a signed notice on GitHub says which version is newest; the installer is checked and run quietly ---
-UPDATE_PUBLIC_KEY_HEX = "85c420c42f28195356f44f1ff86885bc61dcf4926a9b3249a00490cae771cc8b"       # only a notice signed with the matching private key (kept as a GitHub secret) is believed
+UPDATE_PUBLIC_KEY_HEX = "85c420c42f28195356f44f1ff86885bc61dcf4926a9b3249a00490cae771cc8b"       # the first signing key (its private half is only a GitHub secret in the original repo)
+UPDATE_PUBLIC_KEY_2_HEX = "3b83ca8fef029acf5db8b87ca72d0291335aa081b4a0b6cb50daaa022158471b"     # the second signing key, added so releases can later be signed from the private repo; its private half is kept in the owner's password manager
+UPDATE_PUBLIC_KEYS = (UPDATE_PUBLIC_KEY_HEX, UPDATE_PUBLIC_KEY_2_HEX)     # a notice signed by any one of these is believed, nothing else is
 UPDATE_DEFAULT_URL = "https://github.com/deejaymnunez/VisionStudio/releases/latest/download/latest.json"
 UPDATE_MODES = (("auto", "Install automatically when the program opens"), ("ask", "Tell me and let me choose"), ("off", "Never check"))
 UPDATE_DEFAULT_MODE = "auto"
@@ -9537,7 +9539,8 @@ def read_update_notice(public_key_hex, notice_bytes, signature_text, allow_http=
         if len(notice_bytes) > UPDATE_MAX_NOTICE:
             return None
         sig = bytes.fromhex(str(signature_text or "").strip())
-        if not ed25519_verify(bytes.fromhex(public_key_hex), notice_bytes, sig):
+        keys = [public_key_hex] if isinstance(public_key_hex, str) else list(public_key_hex)
+        if not any(ed25519_verify(bytes.fromhex(key), notice_bytes, sig) for key in keys):
             return None
         info = json.loads(notice_bytes.decode("utf-8"))
         parse_version(info["version"])
@@ -9579,7 +9582,7 @@ class UpdateManager(QObject):
     _done = pyqtSignal(object, object)
 
     allow_http = False                  # tests only: lets a local test server stand in for GitHub
-    public_key = UPDATE_PUBLIC_KEY_HEX  # tests only: another key
+    public_key = UPDATE_PUBLIC_KEYS     # tests only: another key (one key as text, or several)
 
     def __init__(self, settings, window=None):
         super().__init__()
