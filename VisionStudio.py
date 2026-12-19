@@ -22,7 +22,9 @@ import traceback
 import hashlib
 import uuid
 import urllib.request
+import urllib.error
 import urllib.parse
+import ssl
 import base64
 import socket
 import hmac
@@ -272,7 +274,7 @@ def get_layouts_folder():
 
 
 APP_VERSION = "26.1"             # the release number; changes only when Luis names a new one (26.1, 26.2 ... 27.0)
-BUILD_NUMBER = 3                  # goes up by one with every update; starts again at 1 with a new version
+BUILD_NUMBER = 4                  # goes up by one with every update; starts again at 1 with a new version
 BUILD_DATE = "2026-12-13"         # the day this build was made
 BUILD_ID = f"{BUILD_DATE}.{BUILD_NUMBER}"      # kept for the log
 
@@ -6718,7 +6720,9 @@ class MusicDucker:
 CONFERENCE_SERVICES = [
     # key, name shown in the list, program file names to look for, a note shown under the list
     ("vb_zoom", "Zoom in the Vision Browser (built in)", (), "Opens Zoom's web version in a Vision Browser window and sign-ins are remembered. "
-     "Paste a meeting link in the box below to join straight away. The web version has fewer features than the Zoom program."),
+     "To join someone's meeting, paste its link in the box below. To host your own, leave the box empty and press Sign In To Zoom, "
+     "then start the meeting in the Zoom web app; its number is picked up here by itself. "
+     "The web version has fewer features than the Zoom program."),
     ("zoom", "Zoom (the Zoom program on this PC)", ("zoom.exe",), "Sign in to Zoom as you always do. Vision Studio only takes Zoom's sound."),
     ("vb_teams", "Microsoft Teams in the Vision Browser (built in)", (), "Opens Teams in a Vision Browser window and sign-ins are remembered."),
     ("teams", "Microsoft Teams (the Teams program on this PC)", ("ms-teams.exe", "teams.exe"), "Sign in to Teams as you always do."),
@@ -6852,6 +6856,8 @@ class ConferenceCapture:
         self.peak = 0.0
         self.peak_time = 0.0
         self.last_data = 0.0
+        self.loud_time = 0.0                # the last time real sound (not silence) came from the program
+        self.launched_at = 0.0
         self.bytes_total = 0
         self.lock = threading.Lock()
         self.generation = 0
@@ -6891,23 +6897,47 @@ class ConferenceCapture:
     def browser_running(self):
         return self.browser is not None and self.browser.poll() is None
 
-    def show_browser(self):
-        """Opens the Vision Browser window for the chosen service if it is not open."""
+    def is_zoom(self):
+        return self.service_key in ("vb_zoom", "zoom")
+
+    def show_browser(self, url=None):
+        """Opens the Vision Browser window for the chosen service if it is not open (at url when given, else the meeting link)."""
         if not self.is_browser() or self.browser_running():
             return
+        address = url or self.meeting_link
+        if self.service_key == "vb_zoom":
+            address = zoom_web_join_url(address)
         try:
             if self.open_browser is not None:
-                self.browser = self.open_browser(self.service_key, self.meeting_link)
+                self.browser = self.open_browser(self.service_key, address)
             else:
                 command = self_command() + ["--meeting", self.service_key]
-                if self.meeting_link:
-                    command += ["--meeting-url", self.meeting_link]
+                if address:
+                    command += ["--meeting-url", address]
                 self.browser = subprocess.Popen(command, stdin=subprocess.DEVNULL)
             RUN_LOG.write("CONFERENCE", f"Opened the Vision Browser for {self.service_key}.")
         except Exception as e:
             self.browser = None
             self.status = f"The Vision Browser could not open: {e}"
             RUN_LOG.write("CONFERENCE", self.status)
+
+    def open_zoom_sign_in(self):
+        """Opens (or reopens) the Vision Browser at Zoom's sign-in page. After signing in it goes on to the Zoom web app,
+        where the host starts a meeting; the capture follows the new window by itself."""
+        self.close_browser()
+        self.show_browser(ZOOM_SIGN_IN_URL)
+        if self.active:
+            self.tick()
+
+    def meeting(self):
+        """The Zoom meeting open in this program's Vision Browser window: {"number", "pwd"} or None."""
+        if self.service_key != "vb_zoom" or not self.browser_running():
+            return None
+        return read_browser_meeting(self.service_key, getattr(self.browser, "pid", 0))
+
+    def meeting_text(self):
+        info = self.meeting()
+        return f" Zoom meeting {spoken_meeting_number(info['number'])} is open." if info else ""
 
     def close_browser(self):
         proc, self.browser = self.browser, None
@@ -6998,11 +7028,19 @@ class ConferenceCapture:
 
     def running_status(self):
         now = time.time()
+        meeting = self.meeting_text()
+        never_heard = self.loud_time < self.launched_at
+        join_hint = ""
+        if self.is_zoom() and never_heard and self.launched_at and now - self.launched_at > 10.0:
+            join_hint = (" In the Zoom meeting, press Join Audio by Computer: Zoom plays nobody's voice until you do. "
+                         "Also check the meeting's speaker volume is up.")
         if self.last_data and now - self.last_data < 2.0:
             if now - self.peak_time < 1.0 and self.peak > 0.004:
-                return f"Capturing {self.display_name()}. Its sound is arriving."
-            return f"Capturing {self.display_name()}. It is quiet right now (nobody is talking, or the meeting has not started)."
-        return f"Capturing {self.display_name()}. It has not played any sound yet."
+                return f"Capturing {self.display_name()}. Its sound is arriving.{meeting}"
+            if join_hint:
+                return f"Capturing {self.display_name()}, but no sound has come from it yet.{meeting}{join_hint}"
+            return f"Capturing {self.display_name()}. It is quiet right now (nobody is talking, or the meeting has not started).{meeting}"
+        return f"Capturing {self.display_name()}. It has not played any sound yet.{meeting}{join_hint}"
 
     def launch(self, pid, exe):
         helper = self.helper()
@@ -7020,6 +7058,7 @@ class ConferenceCapture:
             RUN_LOG.write("CONFERENCE", self.status)
             return
         self.proc, self.pid, self.exe = proc, pid, exe
+        self.launched_at = time.time()
         self.generation += 1
         gen = self.generation
         self.last_data = 0.0
@@ -7066,6 +7105,8 @@ class ConferenceCapture:
         self.peak = float(np.max(np.abs(data))) if len(data) else 0.0
         self.peak_time = time.time()
         self.last_data = self.peak_time
+        if self.peak > 0.004:
+            self.loud_time = self.peak_time
         self.bytes_total += len(block)
         try:
             self.mixer.push_float(GUEST_SOURCE, data)
@@ -7261,11 +7302,95 @@ def browser_profile_folder(key):
     return base
 
 
+ZOOM_SIGN_IN_URL = "https://zoom.us/signin"
+ZOOM_WEB_APP_URL = "https://app.zoom.us/wc"
+ZOOM_MEETING_FILE = "meeting.json"           # the Vision Browser writes the open Zoom meeting here for the main program
+_ZOOM_HOST = r"(?:[a-z0-9-]+\.)*zoom\.us"
+
+
+def zoom_web_join_url(link):
+    """A Zoom invite link (zoom.us/j/123..., zoom.us/w/123...) changed into Zoom's web join page, so it opens in the
+    Vision Browser instead of asking for the Zoom program. The passcode (pwd=) is kept. Anything else comes back unchanged."""
+    text = (link or "").strip()
+    if not text:
+        return text
+    parts = urllib.parse.urlsplit(text if "://" in text else "https://" + text)
+    m = re.fullmatch(r"/(?:j|w)/(\d{9,12})/?", parts.path or "")
+    if not re.fullmatch(_ZOOM_HOST, parts.hostname or "", re.I) or not m:
+        return text
+    pwd = (urllib.parse.parse_qs(parts.query).get("pwd") or [""])[0]
+    return f"https://{parts.hostname}/wc/join/{m.group(1)}" + (f"?pwd={urllib.parse.quote(pwd, safe='')}" if pwd else "")
+
+
+def zoom_meeting_from_url(url):
+    """(meeting number, passcode) when a Zoom address is a meeting page, else ("", "")."""
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+    except ValueError:
+        return "", ""
+    if not re.fullmatch(_ZOOM_HOST, parts.hostname or "", re.I):
+        return "", ""
+    m = re.search(r"/(?:wc/join/|wc/|j/|w/)(\d{9,12})(?:/|$)", parts.path or "")
+    if not m:
+        return "", ""
+    return m.group(1), (urllib.parse.parse_qs(parts.query).get("pwd") or [""])[0]
+
+
+def spoken_meeting_number(number):
+    """123 456 7890, the way Zoom writes it."""
+    groups = {9: (3, 3, 3), 10: (3, 3, 4), 11: (3, 4, 4), 12: (4, 4, 4)}.get(len(number))
+    if not groups:
+        return number
+    out, i = [], 0
+    for g in groups:
+        out.append(number[i:i + g])
+        i += g
+    return " ".join(out)
+
+
+def zoom_invite_link(number, pwd=""):
+    return f"https://zoom.us/j/{number}" + (f"?pwd={urllib.parse.quote(pwd, safe='')}" if pwd else "")
+
+
+def zoom_after_sign_in(url):
+    """True for the Zoom pages a successful sign-in lands on, so the Vision Browser can go on to the web app."""
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+    except ValueError:
+        return False
+    return (re.fullmatch(_ZOOM_HOST, parts.hostname or "", re.I) is not None and parts.hostname.lower() != "app.zoom.us"
+            and re.match(r"/(profile|myhome|home|meeting)(/|$)", parts.path or "") is not None)
+
+
+def write_browser_meeting(key, number="", pwd="", url=""):
+    try:
+        path = os.path.join(browser_profile_folder(key), ZOOM_MEETING_FILE)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"number": number, "pwd": pwd, "url": url, "time": time.time(), "pid": os.getpid()}, f)
+        os.replace(path + ".tmp", path)
+    except Exception:
+        pass
+
+
+def read_browser_meeting(key, pid=0):
+    """The Zoom meeting the Vision Browser window (process pid) has open: {"number", "pwd"} or None."""
+    try:
+        with open(os.path.join(browser_profile_folder(key), ZOOM_MEETING_FILE), encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    if not data.get("number") or (pid and data.get("pid") != pid):
+        return None
+    return data
+
+
 def meeting_main():
     """Runs the Vision Browser window. Returns the exit code."""
     key = _arg_value("--meeting") or "vb_zoom"
     name, start_page, _note = VISION_BROWSER_SERVICES.get(key, VISION_BROWSER_SERVICES["vb_zoom"])
     url = _arg_value("--meeting-url") or start_page
+    if key == "vb_zoom":
+        url = zoom_web_join_url(url)
     flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
     # screen readers need the page's accessibility tree, and meetings must be able to start sound without a click
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (flags + " --force-renderer-accessibility --autoplay-policy=no-user-gesture-required").strip()
@@ -7292,6 +7417,14 @@ def meeting_main():
         profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
     except Exception:
         pass
+    try:
+        # Meeting sites check the browser's name: without "QtWebEngine" it reads as the Chrome it is built on,
+        # so Zoom and others do not turn away the window or switch off computer audio for an unknown browser.
+        profile.setHttpUserAgent(re.sub(r"\s*QtWebEngine/\S+", "", profile.httpUserAgent()))
+    except Exception:
+        pass
+    if key == "vb_zoom":
+        write_browser_meeting(key)                  # no meeting open yet
     windows = []
 
     class MeetingPage(QWebEnginePage):
@@ -7330,16 +7463,21 @@ def meeting_main():
             self.resize(1100, 760)
             layout = QVBoxLayout()
             self.address = QLineEdit(address)
-            self.address.setAccessibleName("Address. Type or paste a meeting link and press Enter")
+            self.address.setAccessibleName("Address. Type or paste a meeting link or web address and press Enter. "
+                                           "Tab moves to the page")
             self.address.returnPressed.connect(self.go)
             layout.addWidget(self.address)
             self.view = QWebEngineView()
             self.view.setAccessibleName("Meeting page")
             self.view.setPage(MeetingPage(self.view))
             self.view.page().settings().setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows, True)
-            self.view.urlChanged.connect(lambda u: self.address.setText(u.toString()) if not self.address.hasFocus() else None)
+            self.view.urlChanged.connect(self.on_url)
             self.view.titleChanged.connect(lambda t: self.setWindowTitle(f"{t} - Vision Browser" if t else f"Vision Browser - {name}"))
-            self.view.loadFinished.connect(lambda ok: self.view.setFocus())
+            self.loading = False
+            self.load_ok = True
+            self.warned_url = ""
+            self.view.loadStarted.connect(self.on_load_started)
+            self.view.loadFinished.connect(self.on_load_finished)
             layout.addWidget(self.view, 1)
             self.setLayout(layout)
             for keys, handler in (("Ctrl+L", lambda: (self.address.setFocus(), self.address.selectAll())),
@@ -7355,11 +7493,51 @@ def meeting_main():
             text = self.address.text().strip()
             if not text:
                 return
+            if key == "vb_zoom":
+                text = zoom_web_join_url(text)
             if "://" not in text:
                 text = "https://" + text
             self.view.setUrl(QUrl(text))
 
+        def on_url(self, u):
+            text = u.toString()
+            if not self.address.hasFocus():
+                self.address.setText(text)
+            if key != "vb_zoom" or self is not windows[0]:
+                return
+            if zoom_after_sign_in(text):
+                RUN_LOG.write("BROWSER", "Signed in to Zoom; opening the Zoom web app.")
+                QTimer.singleShot(0, lambda: self.view.setUrl(QUrl(ZOOM_WEB_APP_URL)))
+                return
+            number, pwd = zoom_meeting_from_url(text)
+            write_browser_meeting(key, number, pwd, text if number else "")
+            if number:
+                RUN_LOG.write("BROWSER", f"Zoom meeting {spoken_meeting_number(number)} is open.")
+
+        def on_load_started(self):
+            self.loading = True
+
+        def on_load_finished(self, ok):
+            self.loading = False
+            self.load_ok = ok
+            if ok:
+                self.view.setFocus()
+            else:
+                QTimer.singleShot(2500, self.check_failed_load)   # a cancelled load is often followed by the real one
+
+        def check_failed_load(self):
+            address = self.view.url().toString()
+            if self.loading or self.load_ok or address == self.warned_url:
+                return
+            self.warned_url = address
+            self.setWindowTitle(f"Page did not load - Vision Browser - {name}")
+            RUN_LOG.write("BROWSER", f"Page did not load: {address}")
+            QMessageBox.warning(self, "Vision Browser", f"This page could not load:\n{address}\n\nCheck the internet connection, "
+                                "then press F5 to try again, or press Ctrl+L and type another address.")
+
         def closeEvent(self, event):
+            if key == "vb_zoom" and windows and self is windows[0]:
+                write_browser_meeting(key)
             if self in windows:
                 windows.remove(self)
             event.accept()
@@ -9254,6 +9432,47 @@ class AccountError(Exception):
     pass
 
 
+def _fallback_ssl_context():
+    """A certificate-checking context built from the certificate list that ships with the program (certifi), or None.
+    Used only when the PC's own list of trusted certificates could not verify a site: an older Windows 10 that has not
+    fetched the newer root certificates can fail this way. Checking stays ON; only the list of trusted roots differs."""
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return None
+
+
+def open_url(request, timeout):
+    """urllib.request.urlopen, plus one retry with the program's own certificate list when the PC's list failed."""
+    try:
+        return urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.URLError as e:
+        if not isinstance(getattr(e, "reason", None), ssl.SSLError):
+            raise
+        context = _fallback_ssl_context()
+        if context is None:
+            raise
+        return urllib.request.urlopen(request, timeout=timeout, context=context)
+
+
+def describe_network_error(e):
+    """A short plain reason for a failed web request, for messages (for example: the date or certificates on this PC)."""
+    reason = getattr(e, "reason", e)
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return "this PC does not trust the site's security certificate; check the PC's date and time and run Windows Update"
+    if isinstance(reason, ssl.SSLError):
+        return "a secure connection could not be made; check the PC's date and time and run Windows Update"
+    if isinstance(reason, socket.gaierror):
+        return "the site's name could not be found; check the internet connection and DNS"
+    if isinstance(reason, (socket.timeout, TimeoutError)):
+        return "the site did not answer in time"
+    if isinstance(reason, ConnectionRefusedError):
+        return "the connection was refused; a firewall or proxy may be blocking it"
+    text = str(reason).strip()
+    return text[:120] if text else type(e).__name__
+
+
 def normalize_account_url(text):
     """https://host[:port] without a trailing slash. http is accepted only for this computer (testing). '' when not usable."""
     text = (text or "").strip().rstrip("/")
@@ -9282,7 +9501,7 @@ def account_request(base_url, path, token="", body=None, timeout=ACCOUNT_TIMEOUT
         headers["Authorization"] = "Bearer " + token
     request = urllib.request.Request(url + path, data=data, headers=headers, method="POST" if data is not None else "GET")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_url(request, timeout) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         message = ""
@@ -9291,8 +9510,8 @@ def account_request(base_url, path, token="", body=None, timeout=ACCOUNT_TIMEOUT
         except Exception:
             pass
         raise AccountError(message or f"The account service answered with error {e.code}.")
-    except (urllib.error.URLError, socket.timeout, ConnectionError, OSError):
-        raise AccountError("The account service could not be reached. Check the internet connection and the address.")
+    except (urllib.error.URLError, socket.timeout, ConnectionError, OSError) as e:
+        raise AccountError("The account service could not be reached: " + describe_network_error(e) + ".")
     except ValueError:
         raise AccountError("The account service sent an answer the program could not read.")
 
@@ -9612,7 +9831,7 @@ class UpdateManager(QObject):
         if not (url.startswith("https://") or (self.allow_http and url.startswith("http://"))):
             raise ValueError("The update address must start with https://.")
         request = urllib.request.Request(url, headers={"User-Agent": f"VisionStudio/{APP_VERSION}"})
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_url(request, timeout) as response:
             final = response.geturl()
             if not (final.startswith("https://") or (self.allow_http and final.startswith("http://"))):
                 raise ValueError("The update server sent the program somewhere that is not https.")
@@ -9636,7 +9855,7 @@ class UpdateManager(QObject):
             notice = self._get(self.url(), UPDATE_MAX_NOTICE)
             signature = self._get(self.url() + ".sig", 1000).decode("ascii", "replace")
         except Exception as e:
-            return None, f"Could not check for updates ({type(e).__name__}). Is the PC online?"
+            return None, f"Could not check for updates: {describe_network_error(e)}. ({type(e).__name__})"
         info = read_update_notice(self.public_key, notice, signature, self.allow_http)
         if info is None:
             return None, "The update notice could not be trusted, so it was ignored."
@@ -12126,7 +12345,7 @@ def _musicbrainz_get(path_and_query):
         MUSICBRAINZ_URL + path_and_query,
         headers={"User-Agent": f"VisionStudio/{APP_VERSION} (https://github.com/deejaymnunez/VisionStudio)",
                  "Accept": "application/json"})
-    with urllib.request.urlopen(request, timeout=20) as response:
+    with open_url(request, 20) as response:
         return json.loads(response.read().decode("utf-8", "replace"))
 
 
@@ -24206,6 +24425,21 @@ class BroadcastingApp(QWidget):
         self.conf_link_edit.setAccessibleName("Meeting link to open in the Vision Browser, optional")
         self.conf_link_edit.setPlaceholderText("Optional: paste a meeting link")
         form.addRow("Meeting link (Vision Browser):", self.conf_link_edit)
+        self.conf_zoom_sign_in_btn = QPushButton("Sign In To Zoom")
+        self.conf_zoom_sign_in_btn.setStyleSheet(BUTTON_STYLE_CONSOLE)
+        self.conf_zoom_sign_in_btn.setAccessibleName("Sign In To Zoom, to host your own meeting from the Vision Browser")
+        self.conf_zoom_sign_in_btn.clicked.connect(self.sign_in_to_zoom)
+        form.addRow(self.conf_zoom_sign_in_btn)
+        self.conf_meeting_label = QLabel("No Zoom meeting is open in the Vision Browser.")
+        self.conf_meeting_label.setWordWrap(True)
+        self.conf_meeting_label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.conf_meeting_label.setAccessibleName("Current Zoom meeting")
+        form.addRow(self.conf_meeting_label)
+        self.conf_copy_meeting_btn = QPushButton("Copy Meeting Link")
+        self.conf_copy_meeting_btn.setStyleSheet(BUTTON_STYLE_CONSOLE)
+        self.conf_copy_meeting_btn.setAccessibleName("Copy Meeting Link, to send to your guest")
+        self.conf_copy_meeting_btn.clicked.connect(self.copy_zoom_meeting_link)
+        form.addRow(self.conf_copy_meeting_btn)
         self.conf_other_combo = QComboBox()
         self.conf_other_combo.setEditable(True)
         self.conf_other_combo.setAccessibleName("Program to capture, used when Another program is chosen")
@@ -24311,6 +24545,36 @@ class BroadcastingApp(QWidget):
         self.conf_note_label.setText(conference_service(key)[3])
         self.conf_other_combo.setEnabled(key == "other")
         self.conf_link_edit.setEnabled(key.startswith("vb_"))
+        for widget in (self.conf_zoom_sign_in_btn, self.conf_meeting_label, self.conf_copy_meeting_btn):
+            widget.setVisible(key == "vb_zoom")
+
+    def sign_in_to_zoom(self):
+        """Switches the conference call on for Zoom in the Vision Browser and opens Zoom's sign-in page there."""
+        index = self.conf_service_combo.findData("vb_zoom")
+        if index >= 0 and self.conf_service_combo.currentData() != "vb_zoom":
+            self.conf_service_combo.setCurrentIndex(index)
+        self.conf_enable_check.setChecked(True)
+        self._zoom_sign_in_pending = True
+        try:
+            self.save_conference_settings(quiet=True)
+        finally:
+            self._zoom_sign_in_pending = False
+        self.conference.open_zoom_sign_in()
+        RUN_LOG.write("CONFERENCE", "Opened Zoom's sign-in page in the Vision Browser.")
+        self.announce("Zoom's sign-in page is opening in the Vision Browser. Sign in with your Zoom email and password; "
+                      "Vision Studio never sees them. Afterwards the Zoom web app opens: start your meeting there, then press "
+                      "Join Audio by Computer. The meeting number shows here by itself.")
+
+    def copy_zoom_meeting_link(self):
+        info = self.conference.meeting()
+        if not info:
+            self.announce("No Zoom meeting is open in the Vision Browser yet. Start or join one first.")
+            return
+        link = zoom_invite_link(info["number"], info.get("pwd", ""))
+        QApplication.clipboard().setText(link)
+        extra = "" if info.get("pwd") else (" Zoom did not show the passcode in the address, so if the meeting has one, "
+                                            "give it to your guest as well, or use Zoom's own Copy Invite Link.")
+        self.announce(f"Meeting link copied: meeting {spoken_meeting_number(info['number'])}.{extra}")
 
     def refresh_conference_programs(self):
         names = other_program_names(list_running_processes())
@@ -24333,7 +24597,7 @@ class BroadcastingApp(QWidget):
         self.conf_level_spin.setValue(int(GUEST_DEFAULTS["guest_level_percent"]))
         self.announce("The recommended voice settings are filled in. Save to keep them.")
 
-    def save_conference_settings(self):
+    def save_conference_settings(self, quiet=False):
         values = {"conference_enabled": "true" if self.conf_enable_check.isChecked() else "false",
                   "conference_service": self.conf_service_combo.currentData(),
                   "conference_other_exe": self.conf_other_combo.currentText().strip(),
@@ -24352,7 +24616,8 @@ class BroadcastingApp(QWidget):
         for key, value in values.items():
             self.settings.setValue(key, value)
         self.apply_conference_settings(from_save=True)
-        self.announce("Conference call settings saved. " + self.conference.status)
+        if not quiet:
+            self.announce("Conference call settings saved. " + self.conference.status)
 
     def apply_conference_settings(self, from_save=False):
         cleaner = self.guest_cleaner
@@ -24370,8 +24635,8 @@ class BroadcastingApp(QWidget):
         if wanted and not (self.mixer.available and cleaner is not None):
             self.conference.status = "Conference audio needs the stream mixer, which is not available (" + self.mixer.unavailable_reason() + ")."
         elif wanted and not self.conference.active:
-            self.conference.start(open_window=from_save)
-        elif wanted and from_save and self.conference.is_browser():
+            self.conference.start(open_window=from_save and not getattr(self, "_zoom_sign_in_pending", False))
+        elif wanted and from_save and self.conference.is_browser() and not getattr(self, "_zoom_sign_in_pending", False):
             self.conference.show_browser()          # saving again brings a closed Vision Browser window back
         elif not wanted and self.conference.active:
             self.conference.stop()
@@ -24392,6 +24657,20 @@ class BroadcastingApp(QWidget):
                 elif state == "waiting" and self._conference_state in ("sound", "capturing"):
                     self.announce(f"{self.conference.display_name()} closed. Waiting for it.")
             self._conference_state = state if self.conference.active else ""
+            info = self.conference.meeting()
+            number = info["number"] if info else ""
+            if number != getattr(self, "_conference_meeting", ""):
+                self._conference_meeting = number
+                if number:
+                    RUN_LOG.write("CONFERENCE", f"Zoom meeting {spoken_meeting_number(number)} is open in the Vision Browser.")
+                    self.announce(f"Zoom meeting {spoken_meeting_number(number)} is open. Copy Meeting Link on the Conference Call "
+                                  "page copies its link for your guest.")
+            if getattr(self, "conf_meeting_label", None) is not None:
+                meeting_line = (f"Zoom meeting {spoken_meeting_number(number)} is open in the Vision Browser"
+                                + (", with its passcode." if info and info.get("pwd") else ".") if number
+                                else "No Zoom meeting is open in the Vision Browser.")
+                if self.conf_meeting_label.text() != meeting_line:
+                    self.conf_meeting_label.setText(meeting_line)
             if getattr(self, "conf_status_label", None) is not None:
                 if self.conf_status_label.text() != status:
                     self.conf_status_label.setText(status)

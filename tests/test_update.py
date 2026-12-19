@@ -335,3 +335,58 @@ def test_the_program_keeps_trusting_the_original_signing_key_and_knows_a_second_
     assert len(keys) == 2 and keys[0] != keys[1]
     assert all(len(k) == 64 and bytes.fromhex(k) for k in keys)
     assert vs.UpdateManager.public_key == keys
+
+
+def test_web_requests_retry_with_the_programs_own_certificate_list(vs, monkeypatch):
+    """An older Windows 10 may not trust a site's certificate chain. The program then retries once with its own list
+    (checking stays on). Other failures are not retried."""
+    import ssl
+    import urllib.error
+    import urllib.request
+    calls = []
+    sentinel = object()
+
+    def fake_urlopen(request, timeout=None, context=None):
+        calls.append(context)
+        if context is None:
+            raise urllib.error.URLError(ssl.SSLCertVerificationError("unable to get local issuer certificate"))
+        return "answer"
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(vs, "_fallback_ssl_context", lambda: sentinel)
+    assert vs.open_url("request", 5) == "answer"
+    assert calls == [None, sentinel]
+
+    calls.clear()
+    monkeypatch.setattr(vs, "_fallback_ssl_context", lambda: None)                  # no fallback list available: the error stands
+    with pytest.raises(urllib.error.URLError):
+        vs.open_url("request", 5)
+    assert calls == [None]
+
+    calls.clear()
+    monkeypatch.setattr(vs, "_fallback_ssl_context", lambda: sentinel)
+
+    def refused(request, timeout=None, context=None):
+        calls.append(context)
+        raise urllib.error.URLError(ConnectionRefusedError())
+    monkeypatch.setattr(urllib.request, "urlopen", refused)
+    with pytest.raises(urllib.error.URLError):
+        vs.open_url("request", 5)
+    assert calls == [None]                                                          # not a certificate problem: no retry
+
+
+def test_the_programs_own_certificate_list_loads_and_still_verifies(vs):
+    import ssl
+    context = vs._fallback_ssl_context()
+    assert context is not None and context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+
+
+def test_network_errors_get_a_plain_reason(vs):
+    import socket
+    import ssl
+    import urllib.error
+    assert "date and time" in vs.describe_network_error(urllib.error.URLError(ssl.SSLCertVerificationError("x")))
+    assert "date and time" in vs.describe_network_error(urllib.error.URLError(ssl.SSLError("x")))
+    assert "name" in vs.describe_network_error(urllib.error.URLError(socket.gaierror(11001, "no such host")))
+    assert "firewall" in vs.describe_network_error(urllib.error.URLError(ConnectionRefusedError()))
+    assert "in time" in vs.describe_network_error(socket.timeout())
+    assert vs.describe_network_error(urllib.error.URLError("something odd")) == "something odd"
