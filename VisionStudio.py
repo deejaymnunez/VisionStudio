@@ -274,7 +274,7 @@ def get_layouts_folder():
 
 
 APP_VERSION = "26.1"             # the release number; changes only when Luis names a new one (26.1, 26.2 ... 27.0)
-BUILD_NUMBER = 4                  # goes up by one with every update; starts again at 1 with a new version
+BUILD_NUMBER = 5                  # goes up by one with every update; starts again at 1 with a new version
 BUILD_DATE = "2026-12-13"         # the day this build was made
 BUILD_ID = f"{BUILD_DATE}.{BUILD_NUMBER}"      # kept for the log
 
@@ -520,25 +520,130 @@ NORMALIZED_CACHE_DIR = os.path.join(tempfile.gettempdir(), "visionstudio_normali
 NORMALIZATION_STATE = {"last_error": "", "ffmpeg_missing": False}
 
 
-def scan_audio_files(folder, recursive=True):
+# While the program starts, music folders are read once on a background thread and the start-up jobs (new-file check,
+# the day's playlists, loudness) use that reading, so the window never waits on a big library, a USB drive waking up,
+# a network drive or a cloud-synced folder. Outside start-up every look reads the folder afresh, as before.
+_FOLDER_CACHE = {"active": False, "entries": {}}
+_FOLDER_CACHE_LOCK = threading.Lock()
+
+
+def scan_audio_files(folder, recursive=True, fresh=False):
     """Finds audio files in a folder, including every subfolder unless recursive=False."""
+    key = (folder, bool(recursive))
+    if not fresh:
+        with _FOLDER_CACHE_LOCK:
+            hit = _FOLDER_CACHE["entries"].get(key) if _FOLDER_CACHE["active"] else None
+        if hit is not None:
+            return list(hit)
+    found = _scan_audio_files_now(folder, recursive)
+    with _FOLDER_CACHE_LOCK:
+        if _FOLDER_CACHE["active"]:
+            _FOLDER_CACHE["entries"][key] = list(found)
+    return found
+
+
+def folder_cache_start():
+    with _FOLDER_CACHE_LOCK:
+        _FOLDER_CACHE["active"] = True
+        _FOLDER_CACHE["entries"] = {}
+
+
+def folder_cache_stop():
+    with _FOLDER_CACHE_LOCK:
+        _FOLDER_CACHE["active"] = False
+        _FOLDER_CACHE["entries"] = {}
+
+
+def read_music_folders(folders, slow_seconds=10.0):
+    """Reads every (folder, recursive) once into the start-up reading. Returns (missing, slow): folders that could not
+    be reached, and folders that took longer than slow_seconds. Meant for a background thread."""
+    missing, slow, seen = [], [], set()
+    for folder, recursive in folders:
+        if not folder or (folder, recursive) in seen:
+            continue
+        seen.add((folder, recursive))
+        started = time.time()
+        if not os.path.isdir(folder):
+            missing.append(folder)
+            continue
+        scan_audio_files(folder, recursive, fresh=True)
+        if time.time() - started > slow_seconds:
+            slow.append((folder, round(time.time() - started)))
+    return missing, slow
+
+
+# Cloud-synced folders (Dropbox, OneDrive): a file that is "online-only" is a placeholder on this PC; opening it makes the
+# sync program download it there and then, which on air means a gap, and reading tags or loudness would download the whole
+# library at once. Windows marks such placeholders, so they are left out until they are on this PC.
+FILE_ATTRIBUTE_OFFLINE = 0x1000
+FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x40000
+FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x400000
+_ONLINE_ONLY_ATTRIBUTES = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+# A song that has just appeared (a programmer's new music still downloading, a copy still running) is used once its size
+# has stayed the same for ARRIVAL_HOLD_SECONDS, so a half-written file never goes on air.
+ARRIVAL_HOLD_SECONDS = 30
+ARRIVAL_RECENT_SECONDS = 180
+_ARRIVALS = {}                       # path: (size, time the size was first seen)
+_ONLINE_ONLY = {}                    # folder: how many online-only songs the last look found there
+_SCAN_STATE_LOCK = threading.Lock()
+
+
+def is_online_only(stat_result):
+    return bool(getattr(stat_result, "st_file_attributes", 0) & _ONLINE_ONLY_ATTRIBUTES)
+
+
+def _still_arriving(path, st, now):
+    created = getattr(st, "st_birthtime", None) or (st.st_ctime if os.name == "nt" else 0)
+    newest = max(st.st_mtime, created or 0)
+    if ARRIVAL_HOLD_SECONDS <= 0 or now - newest > ARRIVAL_RECENT_SECONDS:
+        with _SCAN_STATE_LOCK:
+            _ARRIVALS.pop(path, None)
+        return False
+    with _SCAN_STATE_LOCK:
+        seen = _ARRIVALS.get(path)
+        if seen is None or seen[0] != st.st_size:
+            _ARRIVALS[path] = (st.st_size, now)
+            return True
+        return now - seen[1] < ARRIVAL_HOLD_SECONDS
+
+
+def online_only_counts():
+    with _SCAN_STATE_LOCK:
+        return {folder: n for folder, n in _ONLINE_ONLY.items() if n}
+
+
+def _scan_audio_files_now(folder, recursive=True):
     if not folder or not os.path.isdir(folder):
         return []
     found = []
-    try:
-        if recursive:
-            for root, dirs, files in os.walk(folder):
-                dirs[:] = [d for d in dirs if not d.startswith(".")]
-                for name in files:
-                    if name.lower().endswith(SUPPORTED_AUDIO):
-                        found.append(os.path.join(root, name))
-        else:
-            for name in os.listdir(folder):
-                full = os.path.join(folder, name)
-                if os.path.isfile(full) and name.lower().endswith(SUPPORTED_AUDIO):
-                    found.append(full)
-    except OSError:
-        pass
+    online_only = 0
+    now = time.time()
+    stack = [folder]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if recursive and not entry.name.startswith("."):
+                        stack.append(entry.path)
+                    continue
+                if not entry.name.lower().endswith(SUPPORTED_AUDIO) or not entry.is_file():
+                    continue
+                st = entry.stat(follow_symlinks=False)     # on Windows this comes with the folder listing: no file is opened
+                if is_online_only(st):
+                    online_only += 1
+                    continue
+                if _still_arriving(entry.path, st, now):
+                    continue
+                found.append(entry.path)
+            except OSError:
+                continue
+    with _SCAN_STATE_LOCK:
+        _ONLINE_ONLY[folder] = online_only
     found.sort(key=lambda p: p.lower())
     return found
 
@@ -1799,13 +1904,39 @@ class RotationLibrary:
             self.save()
         return mix
 
-    def detect_new_files(self):
-        """Compares every rotation's folder with the last look. Returns {rotation_id: [new files]}."""
+    def folder_jobs(self):
+        """What a background look needs: [(rotation id, folders, recursive)], read on the window's thread."""
+        jobs = []
+        for rotation in self.rotations:
+            if getattr(rotation, "mix", False):
+                continue
+            try:
+                jobs.append((rotation.id, list(rotation.folders()), bool(getattr(rotation, "recursive", True))))
+            except Exception:
+                pass
+        return jobs
+
+    @staticmethod
+    def read_folder_jobs(jobs):
+        """Runs on a background thread: {rotation id: set of playable songs}, the same as track_paths gives."""
+        listing = {}
+        for rotation_id, folders, recursive in jobs:
+            paths = set()
+            for folder in folders:
+                paths.update(filter_playable(scan_audio_files(folder, recursive)))
+            listing[rotation_id] = paths
+        return listing
+
+    def detect_new_files(self, listing=None):
+        """Compares every rotation's folder with the last look. Returns {rotation_id: [new files]}.
+        listing: what a background look found ({rotation id: songs}); without it the folders are read here."""
         result = {}
         for rotation in self.rotations:
             if getattr(rotation, "mix", False):
                 continue                      # its songs already show up under their own volumes
-            current = set(rotation.track_paths())
+            if listing is not None and rotation.id not in listing:
+                continue                      # added after the background look started: the next look has it
+            current = set(listing[rotation.id]) if listing is not None else set(rotation.track_paths())
             previous = self.known_files.get(rotation.id)
             self.known_files[rotation.id] = current
             if previous is None:
@@ -21364,10 +21495,10 @@ class BroadcastingApp(QWidget):
 
         RUN_LOG.write("START", "Step 7: sounds ready.")
         self.check_ffmpeg_availability()
-        RUN_LOG.write("START", "Step 8: music folder scan.")
+        RUN_LOG.write("START", "Step 8: music folders are read in the background.")
         # Rotations are made on the Rotations page from music categories; nothing is built from folders by itself.
         self.rotation_schedule.ensure_valid()
-        self.rotation_library.detect_new_files()  # first look: remember what is already there
+        self.folders_ready = False             # the first look at the music folders (see start_folder_reading)
         try:
             self.category_library.sync_music(self.rotation_library)
         except Exception as e:
@@ -21433,8 +21564,9 @@ class BroadcastingApp(QWidget):
         self.refresh_status_tree()
         # Folders are set in the Settings tab. Once a music folder is known, the hour's playlist
         # is built and shown in the queue right away (nothing starts playing by itself).
-        if self.setup_complete() and self.rotation_library.rotations:
-            QTimer.singleShot(1500, lambda: self.ensure_hour_playlists(force=True))
+        # The music folders are read on a background thread first; the new-file check, this hour's playlists and the
+        # loudness check follow once that is done (after_folder_reading), so the window is usable straight away.
+        QTimer.singleShot(300, self.start_folder_reading)
         QTimer.singleShot(6000, lambda: None if self.voice_only else self.encoder_bank.resume_saved())
         QTimer.singleShot(9000, self.refresh_account_license)
         if not STATION_CHILD:
@@ -21524,7 +21656,6 @@ class BroadcastingApp(QWidget):
                 "Encoders will stream only the current track file."
             ))
         # Finish analysing any imported files that were not loudness-matched yet.
-        QTimer.singleShot(3000, self.analyze_all_imported_folders)
 
     # --- startup checks ---
     def check_ffmpeg_availability(self):
@@ -21539,6 +21670,57 @@ class BroadcastingApp(QWidget):
             QTimer.singleShot(500, lambda: self.update_status(
                 "Warning: ffmpeg was not found. Loudness matching and streaming will not work until it is installed or bundled."
             ))
+
+    def music_folders_to_read(self):
+        folders = []
+        for rotation in self.rotation_library.rotations:
+            try:
+                for folder in rotation.folders():
+                    folders.append((folder, bool(getattr(rotation, "recursive", True))))
+            except Exception:
+                pass
+        for category in self.category_library.categories:
+            if category.get("folder"):
+                folders.append((category["folder"], True))
+        return folders
+
+    def start_folder_reading(self):
+        """Reads the music folders on a background thread, then continues with after_folder_reading."""
+        folders = self.music_folders_to_read()
+        folder_cache_start()
+        self._folder_reading_started = time.time()
+        RUN_LOG.write("START", f"Reading {len(folders)} music folder(s) in the background.")
+
+        def work():
+            try:
+                missing, slow = read_music_folders(folders)
+            except Exception as e:
+                _log_exception(type(e), e, e.__traceback__)
+                missing, slow = [], []
+            self.gui_caller.jobs.put((lambda: self.after_folder_reading(missing, slow), threading.Event(), {}))
+        threading.Thread(target=work, daemon=True, name="music-folders").start()
+
+    def after_folder_reading(self, missing, slow):
+        seconds = time.time() - getattr(self, "_folder_reading_started", time.time())
+        RUN_LOG.write("START", f"Music folders read in {seconds:.1f} s.")
+        for folder, took in slow:
+            RUN_LOG.write("START", f"Music folder was slow to read ({took} s): {folder}")
+        try:
+            self.rotation_library.detect_new_files()      # first look: remember what is already there
+            self.report_online_only()
+            if self.setup_complete() and self.rotation_library.rotations:
+                self.ensure_hour_playlists(force=True)
+            self.analyze_all_imported_folders()
+        except Exception as e:
+            _log_exception(type(e), e, e.__traceback__)
+        finally:
+            folder_cache_stop()
+            self.folders_ready = True
+        if missing:
+            names = "; ".join(missing[:3]) + (f"; and {len(missing) - 3} more" if len(missing) > 3 else "")
+            RUN_LOG.write("START", "Music folder(s) could not be reached: " + "; ".join(missing))
+            self.update_status(f"Some music folders could not be reached: {names}. Check that the drive is connected, "
+                               "or that the sync program (Dropbox, OneDrive) is running.")
 
     def analyze_all_imported_folders(self):
         paths = []
@@ -22512,20 +22694,67 @@ class BroadcastingApp(QWidget):
         self.refresh_queue_list()
 
     def rescan_library(self):
-        """Picks up new songs and new subfolders without rebuilding the schedule."""
-        if not self.setup_complete():
+        """Picks up new songs and new subfolders without rebuilding the schedule. The folders are read on a background
+        thread (a big library, a network drive or a Dropbox folder never freezes the window); the songs are added here."""
+        if not self.setup_complete() or getattr(self, "_rescan_in_progress", False) or not getattr(self, "folders_ready", True):
             return
         self._rescan_in_progress = True
+        jobs = self.rotation_library.folder_jobs()
+
+        def work():
+            try:
+                listing = RotationLibrary.read_folder_jobs(jobs)
+            except Exception as e:
+                _log_exception(type(e), e, e.__traceback__)
+                listing = None
+            self.gui_caller.jobs.put((lambda: self.finish_rescan(listing), threading.Event(), {}))
+        threading.Thread(target=work, daemon=True, name="music-rescan").start()
+
+    def finish_rescan(self, listing):
         try:
-            new_files = self.rotation_library.detect_new_files()
+            if listing is None:
+                return
+            new_files = self.rotation_library.detect_new_files(listing)
+            for rotation_id, paths in new_files.items():
+                self.normalizer.start(paths)
+                self.rotation.add_new_tracks(rotation_id, paths)
+            if new_files:
+                self.report_new_songs(new_files)
+            self.report_online_only()
         finally:
             self._rescan_in_progress = False
-        total = 0
+
+    def report_new_songs(self, new_files):
+        """Says which songs arrived (a programmer's new music in a Dropbox folder, say), by name, and logs them all."""
+        names = {}
         for rotation_id, paths in new_files.items():
-            self.normalizer.start(paths)
-            total += self.rotation.add_new_tracks(rotation_id, paths)
-        if new_files:
-            self.update_status(f"{sum(len(v) for v in new_files.values())} new song(s) found.")
+            rotation = self.rotation_library.find(rotation_id)
+            label = getattr(rotation, "name", "") or "the library"
+            for path in paths:
+                names.setdefault(label, []).append(os.path.splitext(os.path.basename(path))[0])
+                RUN_LOG.write("LIBRARY", f"New song in {label}: {path}")
+        count = sum(len(v) for v in names.values())
+        parts = []
+        for label, songs in names.items():
+            shown = ", ".join(songs[:3]) + (f" and {len(songs) - 3} more" if len(songs) > 3 else "")
+            parts.append(f"{label}: {shown}")
+        self.update_status(f"{count} new song{'s' if count != 1 else ''} arrived and {'were' if count != 1 else 'was'} "
+                           f"added to rotation. " + "; ".join(parts) + ".")
+
+    def report_online_only(self):
+        """Once per change: songs that are online-only in Dropbox or OneDrive are left out until they are downloaded."""
+        counts = online_only_counts()
+        total = sum(counts.values())
+        if total == getattr(self, "_online_only_reported", 0):
+            return
+        self._online_only_reported = total
+        if not total:
+            return
+        folders = "; ".join(sorted(counts)[:3])
+        RUN_LOG.write("LIBRARY", f"{total} online-only song(s) left out until downloaded: " + "; ".join(sorted(counts)))
+        self.update_status(f"{total} song{'s are' if total != 1 else ' is'} online-only in Dropbox or OneDrive and "
+                           f"left out until downloaded to this PC ({folders}). To fix it, right-click the folder in File "
+                           "Explorer and choose Make available offline (Dropbox) or Always keep on this device (OneDrive).")
 
     # --- clock-driven chores (once a second) ---
     def on_clock_tick(self):
@@ -23239,6 +23468,10 @@ class BroadcastingApp(QWidget):
     def resume_after_start(self):
         """Puts the speakers and automation back the way they were when the program closed."""
         if self.voice_only:
+            return
+        waited = time.time() - getattr(self, "_folder_reading_started", time.time())
+        if not getattr(self, "folders_ready", True) and waited < 120:
+            QTimer.singleShot(1000, self.resume_after_start)   # this hour's playlist comes from the folder reading
             return
         try:
             if str(self.settings.value("speakers_muted", "false")).lower() == "true" and not self.is_muted:
@@ -27490,6 +27723,39 @@ class BroadcastingApp(QWidget):
         self.update_status("Settings saved. Output and processing changes apply now; a new microphone applies the next time it starts.")
 
 
+def show_starting_window():
+    """A small window that says the program is starting, shown before the main window is built, so a slow start is never
+    silent: NVDA reads its title as soon as it has focus. Returns it (close it once the main window is up)."""
+    try:
+        box = QWidget()
+        box.setWindowTitle("Vision Studio is starting")
+        layout = QVBoxLayout(box)
+        label = QLabel("Vision Studio is starting. Please wait; this window closes by itself.")
+        label.setWordWrap(True)
+        label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        label.setAccessibleName("Vision Studio is starting. Please wait")
+        layout.addWidget(label)
+        box.setFixedWidth(420)
+        box.setStyleSheet(MAIN_WINDOW_STYLE)
+        box.show()
+        box.raise_()
+        box.activateWindow()
+        label.setFocus()
+        QApplication.processEvents()
+        return box
+    except Exception:
+        return None
+
+
+def close_starting_window(box):
+    try:
+        if box is not None:
+            box.close()
+            box.deleteLater()
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     if "--make-icon" in sys.argv:             # used by the build: writes the Windows icon file and exits
         _target = sys.argv[sys.argv.index("--make-icon") + 1] if len(sys.argv) > sys.argv.index("--make-icon") + 1 else "VisionStudio.ico"
@@ -27504,11 +27770,15 @@ if __name__ == "__main__":
     if STATION_CHILD and station_running(STATION_ID):
         RUN_LOG.write("STATION", f"{STATION_NAME} is already running; this second copy is closing.")
         sys.exit(0)
+    _quiet_start = STATION_CHILD or "--startup" in sys.argv or "--tray" in sys.argv   # tray starts stay out of sight
+    _starting = None if _quiet_start else show_starting_window()
     if not STATION_CHILD and launcher_enabled() and "--single" not in sys.argv:
         try:
             launcher = StationLauncher()
             launcher.show_remembered()
+            close_starting_window(_starting)
         except Exception as e:
+            close_starting_window(_starting)
             _log_exception(type(e), e, e.__traceback__)
             QMessageBox.critical(None, "Vision Studio could not start",
                                  f"The station list could not start.\n\n{type(e).__name__}: {e}\n\nDetails were saved to:\n{ERROR_LOG_PATH}")
@@ -27524,7 +27794,9 @@ if __name__ == "__main__":
             window.on_startup_launch()
         else:
             window.show_remembered()
+        close_starting_window(_starting)
     except Exception as e:
+        close_starting_window(_starting)
         _log_exception(type(e), e, e.__traceback__)
         QMessageBox.critical(None, "Vision Studio could not start",
                              f"Vision Studio could not start.\n\n{type(e).__name__}: {e}\n\n"

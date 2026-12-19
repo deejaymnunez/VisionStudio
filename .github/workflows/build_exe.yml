@@ -120,13 +120,15 @@ jobs:
           $extra = @()
           if (Test-Path helper\vs_appcapture.exe) { $extra += @("--add-binary", "helper\vs_appcapture.exe;helper") } else { Write-Host "Building without the conference-call helper." }
           if ($env:VS_WEBENGINE -eq "1") { $extra += @("--hidden-import", "PyQt6.QtWebEngineWidgets", "--hidden-import", "PyQt6.QtWebEngineCore") } else { Write-Host "Building without the Vision Browser." }
-          pyinstaller --noconfirm --onefile --windowed --icon VisionStudio.ico --add-binary "ffmpeg\ffmpeg.exe;ffmpeg" @extra VisionStudio.py
+          # One folder of files, not one big file: a single file unpacks ~280 MB to a temporary folder on every launch (and
+          # antivirus scans it each time), so the program seemed to hang at start. The installer copies this folder once.
+          pyinstaller --noconfirm --onedir --windowed --icon VisionStudio.ico --add-binary "ffmpeg\ffmpeg.exe;ffmpeg" @extra VisionStudio.py
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: VisionStudio-App
-          path: dist/VisionStudio.exe
+          path: dist/VisionStudio
 
       - name: Install Inno Setup
         shell: pwsh
