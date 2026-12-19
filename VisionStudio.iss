@@ -1,5 +1,6 @@
 ; Inno Setup script for Vision Studio (VisionStudio).
-; Build with:  ISCC.exe VisionStudio.iss   (after PyInstaller has produced dist\VisionStudio.exe)
+; Build with:  ISCC.exe VisionStudio.iss   (after PyInstaller has produced the folder dist\VisionStudio, with
+; VisionStudio.exe and its _internal folder of libraries)
 
 #define MyAppName "Vision Studio"
 ; The build workflow passes the real numbers with /DMyAppVersion=26.1 /DMyAppVersionInfo=26.1.0.3; these are only the fallback.
@@ -43,6 +44,9 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 ; Remove shortcuts left by earlier builds that used the old name.
 Type: files; Name: "{autoprograms}\Vision Radio.lnk"
 Type: files; Name: "{autodesktop}\Vision Radio.lnk"
+; The libraries of the previous build are removed before the new ones are copied, so none are left over.
+; Builds before 26.1 build 5 were one file and have no _internal folder; then nothing is removed.
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Dirs]
 ; Playlists live inside the program folder, for example C:\Program Files (x86)\Vision Studio\Playlists,
@@ -61,7 +65,9 @@ Name: "{app}\Reports"; Permissions: users-modify
 Name: "{app}\Layouts"; Permissions: users-modify
 
 [Files]
-Source: "dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; The whole program folder: VisionStudio.exe plus _internal (Qt, the Vision Browser, FFmpeg and the rest). Installed
+; once, it starts in a second or two, where the old one-file program unpacked all of this on every launch.
+Source: "dist\VisionStudio\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

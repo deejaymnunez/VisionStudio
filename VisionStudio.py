@@ -520,8 +520,59 @@ NORMALIZED_CACHE_DIR = os.path.join(tempfile.gettempdir(), "visionstudio_normali
 NORMALIZATION_STATE = {"last_error": "", "ffmpeg_missing": False}
 
 
-def scan_audio_files(folder, recursive=True):
+# While the program starts, music folders are read once on a background thread and the start-up jobs (new-file check,
+# the day's playlists, loudness) use that reading, so the window never waits on a big library, a USB drive waking up,
+# a network drive or a cloud-synced folder. Outside start-up every look reads the folder afresh, as before.
+_FOLDER_CACHE = {"active": False, "entries": {}}
+_FOLDER_CACHE_LOCK = threading.Lock()
+
+
+def scan_audio_files(folder, recursive=True, fresh=False):
     """Finds audio files in a folder, including every subfolder unless recursive=False."""
+    key = (folder, bool(recursive))
+    if not fresh:
+        with _FOLDER_CACHE_LOCK:
+            hit = _FOLDER_CACHE["entries"].get(key) if _FOLDER_CACHE["active"] else None
+        if hit is not None:
+            return list(hit)
+    found = _scan_audio_files_now(folder, recursive)
+    with _FOLDER_CACHE_LOCK:
+        if _FOLDER_CACHE["active"]:
+            _FOLDER_CACHE["entries"][key] = list(found)
+    return found
+
+
+def folder_cache_start():
+    with _FOLDER_CACHE_LOCK:
+        _FOLDER_CACHE["active"] = True
+        _FOLDER_CACHE["entries"] = {}
+
+
+def folder_cache_stop():
+    with _FOLDER_CACHE_LOCK:
+        _FOLDER_CACHE["active"] = False
+        _FOLDER_CACHE["entries"] = {}
+
+
+def read_music_folders(folders, slow_seconds=10.0):
+    """Reads every (folder, recursive) once into the start-up reading. Returns (missing, slow): folders that could not
+    be reached, and folders that took longer than slow_seconds. Meant for a background thread."""
+    missing, slow, seen = [], [], set()
+    for folder, recursive in folders:
+        if not folder or (folder, recursive) in seen:
+            continue
+        seen.add((folder, recursive))
+        started = time.time()
+        if not os.path.isdir(folder):
+            missing.append(folder)
+            continue
+        scan_audio_files(folder, recursive, fresh=True)
+        if time.time() - started > slow_seconds:
+            slow.append((folder, round(time.time() - started)))
+    return missing, slow
+
+
+def _scan_audio_files_now(folder, recursive=True):
     if not folder or not os.path.isdir(folder):
         return []
     found = []
@@ -21364,10 +21415,10 @@ class BroadcastingApp(QWidget):
 
         RUN_LOG.write("START", "Step 7: sounds ready.")
         self.check_ffmpeg_availability()
-        RUN_LOG.write("START", "Step 8: music folder scan.")
+        RUN_LOG.write("START", "Step 8: music folders are read in the background.")
         # Rotations are made on the Rotations page from music categories; nothing is built from folders by itself.
         self.rotation_schedule.ensure_valid()
-        self.rotation_library.detect_new_files()  # first look: remember what is already there
+        self.folders_ready = False             # the first look at the music folders (see start_folder_reading)
         try:
             self.category_library.sync_music(self.rotation_library)
         except Exception as e:
@@ -21433,8 +21484,9 @@ class BroadcastingApp(QWidget):
         self.refresh_status_tree()
         # Folders are set in the Settings tab. Once a music folder is known, the hour's playlist
         # is built and shown in the queue right away (nothing starts playing by itself).
-        if self.setup_complete() and self.rotation_library.rotations:
-            QTimer.singleShot(1500, lambda: self.ensure_hour_playlists(force=True))
+        # The music folders are read on a background thread first; the new-file check, this hour's playlists and the
+        # loudness check follow once that is done (after_folder_reading), so the window is usable straight away.
+        QTimer.singleShot(300, self.start_folder_reading)
         QTimer.singleShot(6000, lambda: None if self.voice_only else self.encoder_bank.resume_saved())
         QTimer.singleShot(9000, self.refresh_account_license)
         if not STATION_CHILD:
@@ -21524,7 +21576,6 @@ class BroadcastingApp(QWidget):
                 "Encoders will stream only the current track file."
             ))
         # Finish analysing any imported files that were not loudness-matched yet.
-        QTimer.singleShot(3000, self.analyze_all_imported_folders)
 
     # --- startup checks ---
     def check_ffmpeg_availability(self):
@@ -21539,6 +21590,56 @@ class BroadcastingApp(QWidget):
             QTimer.singleShot(500, lambda: self.update_status(
                 "Warning: ffmpeg was not found. Loudness matching and streaming will not work until it is installed or bundled."
             ))
+
+    def music_folders_to_read(self):
+        folders = []
+        for rotation in self.rotation_library.rotations:
+            try:
+                for folder in rotation.folders():
+                    folders.append((folder, bool(getattr(rotation, "recursive", True))))
+            except Exception:
+                pass
+        for category in self.category_library.categories:
+            if category.get("folder"):
+                folders.append((category["folder"], True))
+        return folders
+
+    def start_folder_reading(self):
+        """Reads the music folders on a background thread, then continues with after_folder_reading."""
+        folders = self.music_folders_to_read()
+        folder_cache_start()
+        self._folder_reading_started = time.time()
+        RUN_LOG.write("START", f"Reading {len(folders)} music folder(s) in the background.")
+
+        def work():
+            try:
+                missing, slow = read_music_folders(folders)
+            except Exception as e:
+                _log_exception(type(e), e, e.__traceback__)
+                missing, slow = [], []
+            self.gui_caller.jobs.put((lambda: self.after_folder_reading(missing, slow), threading.Event(), {}))
+        threading.Thread(target=work, daemon=True, name="music-folders").start()
+
+    def after_folder_reading(self, missing, slow):
+        seconds = time.time() - getattr(self, "_folder_reading_started", time.time())
+        RUN_LOG.write("START", f"Music folders read in {seconds:.1f} s.")
+        for folder, took in slow:
+            RUN_LOG.write("START", f"Music folder was slow to read ({took} s): {folder}")
+        try:
+            self.rotation_library.detect_new_files()      # first look: remember what is already there
+            if self.setup_complete() and self.rotation_library.rotations:
+                self.ensure_hour_playlists(force=True)
+            self.analyze_all_imported_folders()
+        except Exception as e:
+            _log_exception(type(e), e, e.__traceback__)
+        finally:
+            folder_cache_stop()
+            self.folders_ready = True
+        if missing:
+            names = "; ".join(missing[:3]) + (f"; and {len(missing) - 3} more" if len(missing) > 3 else "")
+            RUN_LOG.write("START", "Music folder(s) could not be reached: " + "; ".join(missing))
+            self.update_status(f"Some music folders could not be reached: {names}. Check that the drive is connected, "
+                               "or that the sync program (Dropbox, OneDrive) is running.")
 
     def analyze_all_imported_folders(self):
         paths = []
@@ -23239,6 +23340,10 @@ class BroadcastingApp(QWidget):
     def resume_after_start(self):
         """Puts the speakers and automation back the way they were when the program closed."""
         if self.voice_only:
+            return
+        waited = time.time() - getattr(self, "_folder_reading_started", time.time())
+        if not getattr(self, "folders_ready", True) and waited < 120:
+            QTimer.singleShot(1000, self.resume_after_start)   # this hour's playlist comes from the folder reading
             return
         try:
             if str(self.settings.value("speakers_muted", "false")).lower() == "true" and not self.is_muted:
@@ -27490,6 +27595,39 @@ class BroadcastingApp(QWidget):
         self.update_status("Settings saved. Output and processing changes apply now; a new microphone applies the next time it starts.")
 
 
+def show_starting_window():
+    """A small window that says the program is starting, shown before the main window is built, so a slow start is never
+    silent: NVDA reads its title as soon as it has focus. Returns it (close it once the main window is up)."""
+    try:
+        box = QWidget()
+        box.setWindowTitle("Vision Studio is starting")
+        layout = QVBoxLayout(box)
+        label = QLabel("Vision Studio is starting. Please wait; this window closes by itself.")
+        label.setWordWrap(True)
+        label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        label.setAccessibleName("Vision Studio is starting. Please wait")
+        layout.addWidget(label)
+        box.setFixedWidth(420)
+        box.setStyleSheet(MAIN_WINDOW_STYLE)
+        box.show()
+        box.raise_()
+        box.activateWindow()
+        label.setFocus()
+        QApplication.processEvents()
+        return box
+    except Exception:
+        return None
+
+
+def close_starting_window(box):
+    try:
+        if box is not None:
+            box.close()
+            box.deleteLater()
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     if "--make-icon" in sys.argv:             # used by the build: writes the Windows icon file and exits
         _target = sys.argv[sys.argv.index("--make-icon") + 1] if len(sys.argv) > sys.argv.index("--make-icon") + 1 else "VisionStudio.ico"
@@ -27504,11 +27642,15 @@ if __name__ == "__main__":
     if STATION_CHILD and station_running(STATION_ID):
         RUN_LOG.write("STATION", f"{STATION_NAME} is already running; this second copy is closing.")
         sys.exit(0)
+    _quiet_start = STATION_CHILD or "--startup" in sys.argv or "--tray" in sys.argv   # tray starts stay out of sight
+    _starting = None if _quiet_start else show_starting_window()
     if not STATION_CHILD and launcher_enabled() and "--single" not in sys.argv:
         try:
             launcher = StationLauncher()
             launcher.show_remembered()
+            close_starting_window(_starting)
         except Exception as e:
+            close_starting_window(_starting)
             _log_exception(type(e), e, e.__traceback__)
             QMessageBox.critical(None, "Vision Studio could not start",
                                  f"The station list could not start.\n\n{type(e).__name__}: {e}\n\nDetails were saved to:\n{ERROR_LOG_PATH}")
@@ -27524,7 +27666,9 @@ if __name__ == "__main__":
             window.on_startup_launch()
         else:
             window.show_remembered()
+        close_starting_window(_starting)
     except Exception as e:
+        close_starting_window(_starting)
         _log_exception(type(e), e, e.__traceback__)
         QMessageBox.critical(None, "Vision Studio could not start",
                              f"Vision Studio could not start.\n\n{type(e).__name__}: {e}\n\n"
