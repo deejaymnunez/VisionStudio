@@ -274,7 +274,7 @@ def get_layouts_folder():
 
 
 APP_VERSION = "27.0"             # the release number; changes only when Luis names a new one (26.1, 26.2 ... 27.0)
-BUILD_NUMBER = 1                  # goes up by one with every update; starts again at 0 with a new version
+BUILD_NUMBER = 2                  # goes up by one with every update; starts again at 0 with a new version
 BUILD_DATE = "2026-12-31"         # the day this build was made
 BUILD_ID = f"{BUILD_DATE}.{BUILD_NUMBER}"      # kept for the log
 
@@ -1981,7 +1981,6 @@ VOLUME_ROTOR_KEY = "volume_rotor_json"
 PINNED_HOURS_KEY = "schedule_pinned_json"
 PLAN_SNAPSHOT_KEY = "plan_snapshot_json"
 TAKEOVER_KEY = "schedule_takeover_json"   # {"day": "2026-12-31", "id": ...}: the schedule that took over for that day
-INSTALL_TAKEOVER_KEY = "install_takeover_27_0"   # the one-time switch to the everyday schedule when 27.0 is installed
 LAST_BREAK_KEY = "last_break_mark"   # the mark of the last break that played, e.g. 2026-12-31T15:45
 CATCH_UP_SECONDS = 8 * 60            # a break missed while closed still plays if the program is back this soon
 CATCH_UP_DELAY_MS = 6000             # after the music has started again
@@ -23657,7 +23656,6 @@ class BroadcastingApp(QWidget):
         if not getattr(self, "folders_ready", True) and waited < 120:
             QTimer.singleShot(1000, self.resume_after_start)   # this hour's playlist comes from the folder reading
             return
-        self.install_takeover_once()
         QTimer.singleShot(CATCH_UP_DELAY_MS, self.catch_up_missed_break)
         try:
             if str(self.settings.value("speakers_muted", "false")).lower() == "true" and not self.is_muted:
@@ -24237,26 +24235,6 @@ class BroadcastingApp(QWidget):
         self.event_library.clear_takeover()
         RUN_LOG.write("SCHEDULE", "Take Over Now unchecked: today goes back to the saved schedules.")
         self.generate_schedule(datetime.now().date(), quiet=True)
-
-    def install_takeover_once(self):
-        """Version 27.0 was installed on December 31, 2026, the day a holiday schedule should already have ended: the
-        first start switches to the everyday schedule at once (Take Over Now on it). Runs one time only, and only on
-        that day; after midnight the saved schedules decide as always."""
-        try:
-            if str(self.settings.value(INSTALL_TAKEOVER_KEY, "")).strip():
-                return
-            self.settings.setValue(INSTALL_TAKEOVER_KEY, datetime.now().strftime("%Y-%m-%d %H:%M"))
-            today = datetime.now().date()
-            if today != date(2026, 12, 31) or self.voice_only:
-                return
-            default = self.event_library.default_event()
-            if default is None or not self.event_library.dated_running_on(today, keep=default):
-                return
-            if self.event_library.takeover_event(today) is not None:
-                return
-            self.take_over_with(default, reason="Version 27.0 installed: the everyday schedule takes over. ")
-        except Exception as e:
-            _log_exception(type(e), e, e.__traceback__)
 
     def take_over_now(self):
         """Take Over Now (Schedule page): today is rebuilt from the schedules as they are saved right now."""

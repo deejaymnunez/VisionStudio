@@ -1,5 +1,5 @@
 """Version 27.0: Take Over Now on one schedule, the On box, the never-silent fallback, and the one-time switch to the
-everyday schedule when 27.0 is installed on December 31, 2026 (offscreen)."""
+(offscreen). The one-time switch on December 31 shipped in builds 0 and 1 only."""
 import importlib.util
 import json
 import os
@@ -150,44 +150,6 @@ def test_take_over_with_switches_off_the_holiday_and_rebuilds_today(vs, window):
     library.events.append({"id": "d", "name": "Draft", "entries": [{"rotation_id": "r_auto", "hours": "all"}],
                            "start": "", "end": "", "default": False, "active": False})
     assert window.take_over_with(library.find("d")) is False and "saved with dates" in said[-1]
-
-
-def test_installing_27_on_december_31_switches_to_automation_once(vs, window, monkeypatch):
-    calls, said, today = station(vs, window)
-    window.settings.remove(vs.INSTALL_TAKEOVER_KEY) if hasattr(window.settings, "remove") else None
-
-    class Day(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return datetime(2026, 12, 31, 14, 5)
-    monkeypatch.setattr(vs, "datetime", Day)
-    library = window.event_library
-    start = "2026-12-05T00:00"
-    library.find("xmas").update({"start": start, "end": "2027-01-01T00:00"})
-    window.install_takeover_once()
-    assert library.takeover_event(date(2026, 12, 31))["id"] == "auto"
-    assert library.find("xmas")["active"] is False
-    assert said[-1].startswith("Version 27.0 installed: the everyday schedule takes over. Automation took over now")
-    library.clear_takeover()
-    library.find("xmas")["active"] = True
-    window.install_takeover_once()                                             # one time only
-    assert library.takeover_event(date(2026, 12, 31)) is None and library.find("xmas")["active"] is True
-
-
-def test_installing_27_on_another_day_changes_nothing(vs, window, monkeypatch):
-    calls, said, today = station(vs, window)
-    window.settings.remove(vs.INSTALL_TAKEOVER_KEY)
-
-    class Day(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return datetime(2027, 1, 2, 9, 0)
-    monkeypatch.setattr(vs, "datetime", Day)
-    window.event_library.find("xmas").update({"start": "2027-01-01T00:00", "end": "2027-01-05T00:00"})
-    window.install_takeover_once()
-    assert calls == [] and window.event_library.takeover_event(date(2027, 1, 2)) is None
-    assert window.event_library.find("xmas")["active"] is True
-    assert str(window.settings.value(vs.INSTALL_TAKEOVER_KEY, "")).strip()    # never tried again
 
 
 def test_schedule_page_has_a_take_over_now_box_on_every_schedule_and_an_on_box(vs, window):
