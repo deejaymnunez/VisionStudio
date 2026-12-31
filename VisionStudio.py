@@ -31,7 +31,7 @@ import hmac
 import secrets
 from array import array
 from collections import deque, Counter
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QPushButton,
                              QLabel, QFileDialog, QTabWidget, QFormLayout, QComboBox,
@@ -273,9 +273,9 @@ def get_layouts_folder():
     return tempfile.gettempdir()
 
 
-APP_VERSION = "26.1"             # the release number; changes only when Luis names a new one (26.1, 26.2 ... 27.0)
-BUILD_NUMBER = 5                  # goes up by one with every update; starts again at 1 with a new version
-BUILD_DATE = "2026-12-13"         # the day this build was made
+APP_VERSION = "27.0"             # the release number; changes only when Luis names a new one (26.1, 26.2 ... 27.0)
+BUILD_NUMBER = 0                  # goes up by one with every update; starts again at 0 with a new version
+BUILD_DATE = "2026-12-31"         # the day this build was made
 BUILD_ID = f"{BUILD_DATE}.{BUILD_NUMBER}"      # kept for the log
 
 
@@ -1965,6 +1965,8 @@ class _Hours(list):
 VOLUME_ROTOR_KEY = "volume_rotor_json"
 PINNED_HOURS_KEY = "schedule_pinned_json"
 PLAN_SNAPSHOT_KEY = "plan_snapshot_json"
+TAKEOVER_KEY = "schedule_takeover_json"   # {"day": "2026-12-31", "id": ...}: the schedule that took over for that day
+INSTALL_TAKEOVER_KEY = "install_takeover_27_0"   # the one-time switch to the everyday schedule when 27.0 is installed
 
 
 class RotationSchedule:
@@ -2210,7 +2212,9 @@ class RotationSchedule:
             if rotation_id and self.library.find(rotation_id):
                 return rotation_id
             if self.scheduled_mode():
-                return None                  # a schedule is in charge: no hour is filled from some other rotation
+                # A schedule is in charge but gives this hour nothing that exists (no rotation, or one that was
+                # removed): the station is never left silent. The everyday schedule's music plays, else any rotation.
+                return self.fallback_rotation_id(day, hour)
         if self.rotate_enabled() and (hour % 24) not in self.pinned:
             if self.hour_mode() == "mix" and self.mix_id():
                 return self.mix_id()
@@ -2219,6 +2223,35 @@ class RotationSchedule:
 
     def rotation_id_for_hour(self, hour):
         return self.rotation_id_for(datetime.now().date(), hour)
+
+    def fallback_rotation_id(self, day, hour):
+        """Music for an hour the schedules leave empty, so it is never silent: the everyday schedule's rotation for
+        that hour, else any of its rotations, else the first rotation there is. None only when there are no rotations."""
+        default = self.events.default_event() if self.events is not None else None
+        if default is not None:
+            rotation_id = self.events.entry_rotation(default, hour)
+            if rotation_id and self.library.find(rotation_id):
+                return rotation_id
+            for item in self.events.entries_of(default):
+                if self.library.find(item["rotation_id"]):
+                    return item["rotation_id"]
+        for rotation in self.library.rotations:
+            return rotation.id
+        return None
+
+    def uncovered_hours(self, day):
+        """The hours of that day the saved schedules give no rotation that exists (they play the fallback music)."""
+        if self.events is None or not self.scheduled_mode():
+            return []
+        found = []
+        for hour in range(24):
+            try:
+                rotation_id = self.events.rotation_for_hour(day, hour)
+            except Exception:
+                rotation_id = None
+            if not (rotation_id and self.library.find(rotation_id)):
+                found.append(hour)
+        return found
 
     def set_hour(self, hour, rotation_id):
         self.hours[hour % 24] = rotation_id
@@ -3332,6 +3365,60 @@ class EventLibrary:
             self.events = [e for e in data if isinstance(e, dict) and e.get("id")]
         except Exception:
             self.events = []
+        try:
+            takeover = json.loads(str(self.settings.value(TAKEOVER_KEY, "{}")))
+            self.takeover = takeover if isinstance(takeover, dict) and takeover.get("id") else {}
+        except Exception:
+            self.takeover = {}
+
+    # --- Take Over Now for one schedule: it plays the rest of today, whatever the dates say; midnight ends it ---
+    def takeover_event(self, day):
+        """The schedule that took over for that day, or None."""
+        if not self.takeover or self.takeover.get("day") != day.strftime("%Y-%m-%d"):
+            return None
+        return self.find(self.takeover.get("id"))
+
+    def set_takeover(self, event, day):
+        self.takeover = {"day": day.strftime("%Y-%m-%d"), "id": event["id"]}
+        self._save_takeover()
+
+    def clear_takeover(self):
+        self.takeover = {}
+        self._save_takeover()
+
+    def _save_takeover(self):
+        try:
+            self.settings.setValue(TAKEOVER_KEY, json.dumps(self.takeover))
+        except Exception:
+            pass
+        if self.on_changed:
+            self.on_changed()
+
+    def dated_running_on(self, day, keep=None):
+        """The dated schedules that run at some hour of that day (except `keep`), the ones Take Over Now switches off."""
+        found = []
+        for hour in range(24):
+            for event in self.running_events(datetime(day.year, day.month, day.day, hour, 0)):
+                if event is not keep and not event.get("default") and event not in found:
+                    found.append(event)
+        return found
+
+    def set_on(self, event, on):
+        """The On box: a switched-off schedule stays saved with its dates but never plays. The everyday schedule stays
+        on, so there is always something to come back to. Returns an error text, or '' when done."""
+        if event.get("default") and not on:
+            return ("The everyday schedule always stays on, so the station has something to play when no dated "
+                    "schedule does. To play another schedule today, check Take Over Now on that one.")
+        if on and not event.get("active"):
+            problem = self.validate(event)
+            if problem:
+                return problem
+        event["active"] = bool(on)
+        if not on and self.takeover.get("id") == event["id"]:
+            self.takeover = {}
+            self._save_takeover()
+        self._changed()
+        return ""
 
     def save(self):
         try:
@@ -3451,6 +3538,9 @@ class EventLibrary:
         event = self.find(event_id)
         if event:
             self.events.remove(event)
+            if self.takeover.get("id") == event_id:
+                self.takeover = {}
+                self._save_takeover()
             self._changed()
 
     def occurrences(self, event, around):
@@ -3495,7 +3585,11 @@ class EventLibrary:
         return self.event_at(datetime(day.year, day.month, day.day, int(hour) % 24, 0))
 
     def active_event(self, day, hour):
-        """The schedule that decides this hour: a running dated schedule that covers it, else the default one."""
+        """The schedule that decides this hour: one that took over for the day (Take Over Now), else a running dated
+        schedule that covers it, else the default one."""
+        taken = self.takeover_event(day)
+        if taken is not None and self.entry_rotation(taken, hour):
+            return taken
         moment = datetime(day.year, day.month, day.day, int(hour) % 24, 0)
         for event in self.running_events(moment):
             if self.entry_rotation(event, hour):
@@ -3550,14 +3644,19 @@ class EventLibrary:
         tail = f". Plays {names}" if names else ""
         box = "Default schedule box: checked, on air now" if self.is_default_now(event, now) \
             else "Default schedule box: not checked"
+        taken = self.takeover_event(now.date())
+        took = ". Took over today until midnight" if taken is not None and taken["id"] == event["id"] else ""
         if event.get("default"):
             if not event.get("active", True):
                 return f"{event['name']}: everyday schedule, off{tail}"
-            return f"{event['name']}: everyday schedule with no dates. {box}{tail}"
-        if not event.get("active"):
+            return f"{event['name']}: everyday schedule with no dates, on. {box}{took}{tail}"
+        start, end = parse_moment(event.get("start")), parse_moment(event.get("end"))
+        if start is None or end is None:
             return f"{event['name']}: draft, not scheduled yet{tail}"
-        start, end = parse_moment(event["start"]), parse_moment(event["end"])
-        text = f"{event['name']}: {start.strftime('%B %d, %Y')} through {end.strftime('%B %d, %Y')}"
+        if not event.get("active"):
+            return (f"{event['name']}: {start.strftime('%B %d, %Y')} through {end.strftime('%B %d, %Y')}, "
+                    f"switched off, does not play{took}{tail}")
+        text = f"{event['name']}: {start.strftime('%B %d, %Y')} through {end.strftime('%B %d, %Y')}, on"
         if event.get("repeat"):
             text += ", repeats every year"
         if event.get("voice"):
@@ -3567,7 +3666,7 @@ class EventLibrary:
         else:
             nxt = self.next_start(event, now)
             text += f". {box} (next starts {nxt.strftime('%B %d, %Y')})" if nxt else f". {box} (finished)"
-        return text + tail
+        return text + took + tail
 
 
 class BreakMarks:
@@ -14623,16 +14722,26 @@ class ScheduleTab(QWidget):
         heading = QLabel("Schedules: make a schedule, add its rotations, and give it dates, or no dates for the everyday "
                          "one. The everyday schedule plays whenever no dated schedule does; a dated one such as a holiday "
                          "takes over between its dates and the everyday one comes back by itself. Saving never changes "
-                         "what is on the air: the saved schedules take over at midnight. To switch today at once, press "
-                         "Take Over Now. Generate Schedule (Ctrl+Alt+C) rebuilds today or tomorrow.")
+                         "what is on the air: the saved schedules take over at midnight. Each schedule in the list has "
+                         "a Take Over Now box: press Space to check it, and that schedule plays at once for the rest of "
+                         "today, the queue is rebuilt from it, and the dated schedule that was playing is switched off. "
+                         "The On box switches the selected schedule off or back on. The Take Over Now button switches "
+                         "today to all the saved schedules at once. Generate Schedule (Ctrl+Alt+C) rebuilds today or tomorrow.")
         heading.setWordWrap(True)
         heading.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         layout.addWidget(heading)
         self.event_list = ActionList()
-        self.event_list.setAccessibleName("Schedules")
+        self.event_list.setAccessibleName("Schedules. Each one has a Take Over Now box; press Space to check it.")
         self.event_list.edit_requested.connect(self.edit_event)
         self.event_list.delete_requested.connect(self.remove_event)
+        self.event_list.itemChanged.connect(self.on_takeover_box)
+        self.event_list.currentRowChanged.connect(lambda _row: self.sync_on_box())
         layout.addWidget(self.event_list)
+        self.on_box = QCheckBox("On: the selected schedule plays when its dates come")
+        self.on_box.setAccessibleDescription("Unchecked, the schedule stays saved with its dates but does not play. "
+                                             "The everyday schedule always stays on.")
+        self.on_box.clicked.connect(self.on_box_clicked)
+        layout.addWidget(self.on_box)
         buttons = QHBoxLayout()
         for text, handler in (("New Schedule", self.add_event), ("Edit Selected (Enter)", self.edit_event),
                               ("Remove Selected", self.remove_event),
@@ -14794,12 +14903,58 @@ class ScheduleTab(QWidget):
     # --- named schedules ---
     def refresh_events(self):
         row = self.event_list.currentRow()
-        self.event_list.clear()
         library = self.app.event_library
-        for event in library.events:
-            self.event_list.addItem(library.describe(event, rotation_library=self.app.rotation_library))
-        if self.event_list.count():
-            self.event_list.setCurrentRow(max(0, min(row, self.event_list.count() - 1)))
+        taken = library.takeover_event(datetime.now().date())
+        self.event_list.blockSignals(True)
+        try:
+            self.event_list.clear()
+            for event in library.events:
+                item = QListWidgetItem(library.describe(event, rotation_library=self.app.rotation_library)
+                                       + ". Take Over Now")
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked if taken is not None and taken["id"] == event["id"]
+                                   else Qt.CheckState.Unchecked)
+                self.event_list.addItem(item)
+            if self.event_list.count():
+                self.event_list.setCurrentRow(max(0, min(row, self.event_list.count() - 1)))
+        finally:
+            self.event_list.blockSignals(False)
+        self.sync_on_box()
+
+    def sync_on_box(self):
+        event = self.selected_event()
+        self.on_box.setEnabled(event is not None)
+        self.on_box.setChecked(bool(event is not None and event.get("active", event.get("default"))))
+        if event is not None:
+            self.on_box.setAccessibleName(f"On: {event['name']} plays when its dates come")
+
+    def on_box_clicked(self, checked):
+        event = self.selected_event()
+        if event is None:
+            return
+        before = self.app.plan_signature()
+        problem = self.app.event_library.set_on(event, checked)
+        if problem:
+            self.sync_on_box()
+            self.app.announce(problem)
+            return
+        state = "on" if checked else "switched off; it stays saved and does not play"
+        self.app.on_events_changed(event, before, lead=f"Schedule {event['name']} {state}.")
+
+    def on_takeover_box(self, item):
+        row = self.event_list.row(item)
+        events = self.app.event_library.events
+        if not 0 <= row < len(events):
+            return
+        event = events[row]
+        if item.checkState() == Qt.CheckState.Checked:
+            if not self.app.take_over_with(event):
+                self.refresh_events()
+        else:
+            taken = self.app.event_library.takeover_event(datetime.now().date())
+            if taken is not None and taken["id"] == event["id"]:
+                self.app.cancel_takeover()
+        self.app.refresh_schedule_views()
 
     def selected_event(self):
         row = self.event_list.currentRow()
@@ -14834,6 +14989,9 @@ class ScheduleTab(QWidget):
         overlaps = library.overlaps(event)
         note = f" It overlaps {', '.join(overlaps)}; the one that starts later wins on the days they share." if overlaps else ""
         self.app.on_events_changed(event, before, lead=f"Schedule {event['name']} saved.{note}")
+        warning = self.app.uncovered_warning(datetime.now().date() + timedelta(days=1), "tomorrow").strip()
+        if warning:
+            QMessageBox.warning(self, "Schedule saved: check tomorrow", warning)
 
     def remove_event(self):
         event = self.selected_event()
@@ -23473,6 +23631,7 @@ class BroadcastingApp(QWidget):
         if not getattr(self, "folders_ready", True) and waited < 120:
             QTimer.singleShot(1000, self.resume_after_start)   # this hour's playlist comes from the folder reading
             return
+        self.install_takeover_once()
         try:
             if str(self.settings.value("speakers_muted", "false")).lower() == "true" and not self.is_muted:
                 self.toggle_mute()
@@ -23993,11 +24152,84 @@ class BroadcastingApp(QWidget):
             text = f" Nothing on the air changed. Today and tomorrow play: {now_plan}."
         else:
             text = f" Nothing on the air changed. Today plays: {now_plan}. From midnight: {next_plan}."
-        gaps = [h for h in range(24) if not self.rotation_schedule.rotation_id_for(tomorrow, h)]
-        if gaps:
-            text += (" Warning: tomorrow these hours have no rotation, and the station keeps playing what it has: "
-                     + ", ".join(hour_label(h) for h in gaps[:8]) + (", ..." if len(gaps) > 8 else "") + ".")
+        text += self.uncovered_warning(tomorrow, "tomorrow")
         return text
+
+    def uncovered_warning(self, day, when):
+        """Words for the hours of that day no schedule gives music to, and what plays there instead ('' when none)."""
+        try:
+            gaps = self.rotation_schedule.uncovered_hours(day)
+        except Exception:
+            gaps = []
+        if not gaps:
+            return ""
+        fallback = self.rotation_library.find(self.rotation_schedule.fallback_rotation_id(day, gaps[0]))
+        hours = ", ".join(hour_label(h) for h in gaps[:8]) + (", ..." if len(gaps) > 8 else "")
+        if fallback is None:
+            return f" Warning: {when} these hours have no rotation and there is no music to fall back on: {hours}."
+        return (f" Warning: {when} these hours have no rotation of their own, so {fallback.name} plays there to keep "
+                f"the station on the air: {hours}. Check the schedule's rotations.")
+
+    def take_over_with(self, event, reason=""):
+        """Take Over Now on one schedule: it plays for the rest of today. The dated schedules running today are switched
+        off so they cannot come back, the queue is rebuilt from this schedule at once, and from midnight the saved
+        schedules decide again. Returns True when it took over."""
+        if self.voice_only:
+            self.announce("Voice tracking only is on. Turn it off in the Voice Track menu to take over.")
+            return False
+        library = self.event_library
+        if not library.entries_of(event):
+            self.announce(f"{event['name']} has no rotations yet. Edit it and add a rotation first.")
+            return False
+        if not event.get("default") and (parse_moment(event.get("start")) is None or parse_moment(event.get("end")) is None):
+            self.announce(f"{event['name']} has not been saved with dates yet. Edit it and save it first.")
+            return False
+        today = datetime.now().date()
+        switched = library.dated_running_on(today, keep=event)
+        for other in switched:
+            other["active"] = False
+        event["active"] = True
+        library.save()
+        library.set_takeover(event, today)
+        lead = reason + f"{event['name']} took over now, until midnight."
+        if switched:
+            lead += " Switched off: " + ", ".join(e["name"] for e in switched) + " (kept saved; check On to use it again)."
+        RUN_LOG.write("SCHEDULE", lead)
+        self.generate_schedule(today, quiet=True)
+        tomorrow = today + timedelta(days=1)
+        text = lead + f" From midnight: {self.describe_day_plan(tomorrow)}." + self.uncovered_warning(tomorrow, "tomorrow")
+        RUN_LOG.write("SCHEDULE", text)
+        self.announce(text)
+        self.refresh_schedule_views()
+        return True
+
+    def cancel_takeover(self):
+        """Take Over Now unchecked: today goes back to what the saved schedules say, at once."""
+        if self.event_library.takeover_event(datetime.now().date()) is None:
+            return
+        self.event_library.clear_takeover()
+        RUN_LOG.write("SCHEDULE", "Take Over Now unchecked: today goes back to the saved schedules.")
+        self.generate_schedule(datetime.now().date(), quiet=True)
+
+    def install_takeover_once(self):
+        """Version 27.0 was installed on December 31, 2026, the day a holiday schedule should already have ended: the
+        first start switches to the everyday schedule at once (Take Over Now on it). Runs one time only, and only on
+        that day; after midnight the saved schedules decide as always."""
+        try:
+            if str(self.settings.value(INSTALL_TAKEOVER_KEY, "")).strip():
+                return
+            self.settings.setValue(INSTALL_TAKEOVER_KEY, datetime.now().strftime("%Y-%m-%d %H:%M"))
+            today = datetime.now().date()
+            if today != date(2026, 12, 31) or self.voice_only:
+                return
+            default = self.event_library.default_event()
+            if default is None or not self.event_library.dated_running_on(today, keep=default):
+                return
+            if self.event_library.takeover_event(today) is not None:
+                return
+            self.take_over_with(default, reason="Version 27.0 installed: the everyday schedule takes over. ")
+        except Exception as e:
+            _log_exception(type(e), e, e.__traceback__)
 
     def take_over_now(self):
         """Take Over Now (Schedule page): today is rebuilt from the schedules as they are saved right now."""
@@ -24061,6 +24293,7 @@ class BroadcastingApp(QWidget):
                 "earlier ones were replaced.")
         if hourly == 0:
             text += " No hour had a rotation with songs in it. Check that the schedule's rotations have music categories."
+        text += self.uncovered_warning(day, "on that day")
         if day == today and self.playlists_enabled() and hourly:
             now = datetime.now()
             self.append_attempted = {k for k in self.append_attempted if k[0] != today}
