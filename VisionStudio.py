@@ -274,12 +274,26 @@ def get_layouts_folder():
 
 
 APP_VERSION = "27.0"             # the release number; changes only when Luis names a new one (26.1, 26.2 ... 27.0)
-BUILD_NUMBER = 0                  # goes up by one with every update; starts again at 0 with a new version
+BUILD_NUMBER = 1                  # goes up by one with every update; starts again at 0 with a new version
 BUILD_DATE = "2026-12-31"         # the day this build was made
 BUILD_ID = f"{BUILD_DATE}.{BUILD_NUMBER}"      # kept for the log
 
 
 PRACTICE = {"on": False}        # Practice mode: nothing reaches the stream, the recording, the as-run log or the saved play history
+
+
+_SECRET_IN_URL = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^:/@\s]+):([^@\s]+)@")
+_SECRET_WORDS = re.compile(r"(?i)\b(password|passwd|pwd)(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;]+)")
+
+
+def hide_secrets(text):
+    """Takes passwords out of a line before it goes in a log: icecast://source:PASSWORD@host becomes
+    icecast://source:[hidden]@host, and 'password=...' becomes 'password=[hidden]'."""
+    try:
+        text = _SECRET_IN_URL.sub(lambda m: f"{m.group(1)}{m.group(2)}:[hidden]@", str(text))
+        return _SECRET_WORDS.sub(lambda m: f"{m.group(1)}{m.group(2)}[hidden]", text)
+    except Exception:
+        return text
 
 
 class RunLog:
@@ -300,6 +314,7 @@ class RunLog:
             if kind in ("PLAY", "BREAK", "SHOWS"):
                 return
             text = "(practice) " + text
+        text = hide_secrets(text)
         try:
             with self.lock:
                 os.makedirs(self.folder, exist_ok=True)
@@ -328,7 +343,7 @@ def _log_exception(exc_type, exc_value, exc_tb):
     try:
         with open(ERROR_LOG_PATH, "a", encoding="utf-8") as log_file:
             log_file.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
-            log_file.write("".join(traceback.format_exception(exc_type, exc_value, exc_tb)))
+            log_file.write(hide_secrets("".join(traceback.format_exception(exc_type, exc_value, exc_tb))))
             log_file.write("\n")
     except Exception:
         pass
@@ -1967,6 +1982,9 @@ PINNED_HOURS_KEY = "schedule_pinned_json"
 PLAN_SNAPSHOT_KEY = "plan_snapshot_json"
 TAKEOVER_KEY = "schedule_takeover_json"   # {"day": "2026-12-31", "id": ...}: the schedule that took over for that day
 INSTALL_TAKEOVER_KEY = "install_takeover_27_0"   # the one-time switch to the everyday schedule when 27.0 is installed
+LAST_BREAK_KEY = "last_break_mark"   # the mark of the last break that played, e.g. 2026-12-31T15:45
+CATCH_UP_SECONDS = 8 * 60            # a break missed while closed still plays if the program is back this soon
+CATCH_UP_DELAY_MS = 6000             # after the music has started again
 
 
 class RotationSchedule:
@@ -10429,7 +10447,9 @@ class EncoderSlot(QObject):
         except Exception:
             wanted = 10
         if self.fail_count >= 10:
-            wanted = max(wanted, 30)
+            wanted = max(wanted, 10)
+        elif self.fail_count >= 5:
+            wanted = max(wanted, 3)
         elif self.fail_count >= 2:
             wanted = max(wanted, 1)
         return wanted
@@ -10540,7 +10560,8 @@ class EncoderSlot(QObject):
         if self.state == "connecting" and now - self.connect_started >= CONNECT_CONFIRM_SECONDS:
             self.live_since = now
             self.last_write = now
-            self.fail_count = 0
+            # fail_count is cleared only after the stream has stayed up for STABLE_SECONDS (below), so a connection
+            # that drops again a few seconds later waits a little longer each time instead of retrying every second.
             was_retry = self.quiet_retry
             self.quiet_retry = False
             self.retry_pending = False
@@ -10551,6 +10572,10 @@ class EncoderSlot(QObject):
             return
         if self.state != "live":
             return
+        if self.fail_count and now - self.live_since >= STABLE_SECONDS:
+            if self.fail_count >= 3:
+                RUN_LOG.write("ENCODER", f"{self.stream_name}: steady again after {self.fail_count} drop(s).")
+            self.fail_count = 0
         # Stall: ffmpeg is running but no audio has gone out for 10 seconds.
         if now - self.last_write > STALL_SECONDS:
             self.handle_drop(f"no audio was sent for {int(now - self.last_write)} seconds, the connection stalled")
@@ -10714,6 +10739,7 @@ class EncoderSlot(QObject):
 
 
 STALL_SECONDS = 10
+STABLE_SECONDS = 60          # a reconnected stream counts as steady once it has stayed up this long
 SERVER_CHECK_SECONDS = 30
 
 STATE_TEXT = {"offline": "Offline", "connecting": "Connecting", "live": "LIVE"}
@@ -23632,6 +23658,7 @@ class BroadcastingApp(QWidget):
             QTimer.singleShot(1000, self.resume_after_start)   # this hour's playlist comes from the folder reading
             return
         self.install_takeover_once()
+        QTimer.singleShot(CATCH_UP_DELAY_MS, self.catch_up_missed_break)
         try:
             if str(self.settings.value("speakers_muted", "false")).lower() == "true" and not self.is_muted:
                 self.toggle_mute()
@@ -27728,6 +27755,7 @@ class BroadcastingApp(QWidget):
 
     def play_break_sequence(self, slot):
         RUN_LOG.write("BREAK", f"{slot} break starting.")
+        self.remember_break_played()
         config = SLOT_CONFIG.get(slot, {"folder_key": slot, "sequence": "simple"})
         jingle_folder = ""
         own_jingles = self.rotation_break_files(slot)
@@ -27744,6 +27772,49 @@ class BroadcastingApp(QWidget):
             RUN_LOG.write("BREAK", f"{slot} break: this hour is a commercial-free mix hour, so only the station IDs play "
                                    f"(jingle, sweeper, jingle) and no commercials.")
         self.sequence_player.play_sequence(slot, sequence, jingle_folder)
+
+    @staticmethod
+    def nearest_mark(moment):
+        """The :00, :15, :30 or :45 mark closest to a moment (a break can start a few seconds before its mark)."""
+        base = moment.replace(minute=0, second=0, microsecond=0)
+        quarters = round((moment - base).total_seconds() / 900)
+        return base + timedelta(minutes=15 * quarters)
+
+    def remember_break_played(self):
+        try:
+            self.settings.setValue(LAST_BREAK_KEY, self.nearest_mark(datetime.now()).strftime("%Y-%m-%dT%H:%M"))
+        except Exception:
+            pass
+
+    def catch_up_missed_break(self):
+        """Vision Studio was closed (or restarting) when a :00, :15, :30 or :45 mark went by: if it starts again within
+        a few minutes of that mark, the break plays now instead of being lost. Never twice, never on a switched-off mark,
+        and never while live, paused or with automation off."""
+        try:
+            now = datetime.now()
+            mark = now.replace(minute=(now.minute // 15) * 15, second=0, microsecond=0)
+            late = (now - mark).total_seconds()
+            if late > CATCH_UP_SECONDS:
+                return
+            done = str(self.settings.value(LAST_BREAK_KEY, "") or "")
+            if done >= mark.strftime("%Y-%m-%dT%H:%M"):
+                return
+            slot = {0: ":00", 15: ":15", 30: ":30", 45: ":45"}[mark.minute]
+            if not self.break_marks.enabled(mark.date(), mark.hour, slot):
+                return
+            if self.voice_only or not self.rotation.automation_on or not self.rotation.is_running:
+                return
+            if self.rotation.is_paused_for_sequence or self.rotation.break_is_armed("LIVE") or self.live_station.state == "waiting":
+                return
+            self.remember_break_played()
+            minutes = int(late // 60)
+            when = "just now" if minutes < 1 else f"{minutes} minute{'s' if minutes != 1 else ''} ago"
+            text = f"The {slot} break was missed while Vision Studio was closed ({when}), so it plays now."
+            RUN_LOG.write("BREAK", text)
+            self.update_status(text)
+            self.start_break(slot)
+        except Exception as e:
+            _log_exception(type(e), e, e.__traceback__)
 
     def on_air_rotation(self, seconds_ahead=90):
         """The rotation on the air for the hour this break belongs to (a top-of-the-hour break fires just before the
