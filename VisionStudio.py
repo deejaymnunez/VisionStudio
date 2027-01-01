@@ -274,7 +274,7 @@ def get_layouts_folder():
 
 
 APP_VERSION = "27.0"             # the release number; changes only when Luis names a new one (26.1, 26.2 ... 27.0)
-BUILD_NUMBER = 2                  # goes up by one with every update; starts again at 0 with a new version
+BUILD_NUMBER = 3                  # goes up by one with every update; starts again at 0 with a new version
 BUILD_DATE = "2026-12-31"         # the day this build was made
 BUILD_ID = f"{BUILD_DATE}.{BUILD_NUMBER}"      # kept for the log
 
@@ -6596,6 +6596,12 @@ class SequencePlayer:
         playback_path = normalize_file_loudness(next_file, self.on_status)
         self.player.setSource(QUrl.fromLocalFile(playback_path))
         self.player.play()
+        self.current_file = next_file
+        if getattr(self, "on_item_started", None):
+            try:
+                self.on_item_started(next_file, self.slot)
+            except Exception as e:
+                _log_exception(type(e), e, e.__traceback__)
 
     ITEM_BEEP_LEAD_MS = 2000
     ITEM_BEEP_MIN_MS = 3000
@@ -9761,6 +9767,166 @@ def account_request(base_url, path, token="", body=None, timeout=ACCOUNT_TIMEOUT
         raise AccountError("The account service could not be reached: " + describe_network_error(e) + ".")
     except ValueError:
         raise AccountError("The account service sent an answer the program could not read.")
+
+
+# --- The control panel follows Vision Studio (27.0 build 3) ---
+IMAGING_TEXT = "Radio imaging"            # what listeners see while Top of the hour, the jingles or Half past play
+COMMERCIAL_TEXT = "Commercial break"      # and while a commercial plays
+PANEL_BEAT_SECONDS = 5
+IMAGING_CATEGORY_TYPES = ("top", "jingles", "half", "holiday", "jingle", "sweeper")
+
+
+def panel_kind_of(path, categories, slot=""):
+    """song, jingle or ad: what the file is, by the category folder it is in."""
+    norm = os.path.normcase(os.path.normpath(path or ""))
+    for c in categories or []:
+        folder = c.get("folder") or ""
+        if not folder:
+            continue
+        base = os.path.normcase(os.path.normpath(folder))
+        if norm.startswith(base + os.sep):
+            if c.get("type") == "ad":
+                return "ad"
+            if c.get("type") in IMAGING_CATEGORY_TYPES:
+                return "jingle"
+            return "song"
+    if slot:
+        return "ad" if slot == "ad" else "jingle"
+    return "song"
+
+
+class PanelLink:
+    """Tells the station's control panel what Vision Studio is playing and how far in, so that if Vision Studio's
+    stream drops the panel carries on with the same song from the same second, and hands back when Vision Studio is
+    back. While Live Assist is on, a song the panel does not have is added to Hot AC (here and on the panel).
+    The program is signed in to the Sonvista account, which gives it a one-hour pass: no key to copy."""
+
+    def __init__(self, account, settings, categories):
+        self.account, self.settings, self.categories = account, settings, categories
+        self.pass_info = None
+        self.fingerprints = {}
+        self.busy = threading.Lock()
+        self.added = set()
+        self.last_error = 0.0
+        self.last_result = ""
+
+    def station(self, token):
+        chosen = str(self.settings.value("panel_station", "") or "")
+        if chosen:
+            return chosen
+        stations = account_request(self.account.url(), "/api/v1/me", token=token).get("stations") or []
+        if stations:
+            self.settings.setValue("panel_station", stations[0])
+            return stations[0]
+        return ""
+
+    def get_pass(self, fresh=False):
+        token = self.account.token()
+        if not token:
+            return None
+        p = self.pass_info
+        if fresh or not p or p.get("expires", 0) - time.time() < 300:
+            slug = self.station(token)
+            if not slug:
+                return None
+            p = account_request(self.account.url(), f"/api/v1/stations/{urllib.parse.quote(slug)}/pass", token=token)
+            self.pass_info = p
+        return p
+
+    def fingerprint(self, path):
+        st = os.stat(path)
+        key = (path, st.st_size, int(st.st_mtime))
+        if key not in self.fingerprints:
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for block in iter(lambda: f.read(1 << 20), b""):
+                    h.update(block)
+            if len(self.fingerprints) > 500:
+                self.fingerprints.clear()
+            self.fingerprints[key] = h.hexdigest()
+        return self.fingerprints[key]
+
+    def panel_call(self, method, path, params=None, body=None, raw=None, retry=True):
+        p = self.get_pass()
+        if not p:
+            return None
+        url = f"{p['panel']}/api/station/v1/{urllib.parse.quote(p['slug'])}{path}"
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        headers = {"Authorization": "VSPASS " + p["pass"], "Accept": "application/json", "User-Agent": "VisionStudio"}
+        data = raw
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        elif raw is not None:
+            headers["Content-Type"] = "application/octet-stream"
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with open_url(request, 120 if raw is not None else 8) as response:
+                return json.loads(response.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and retry:
+                self.get_pass(fresh=True)
+                return self.panel_call(method, path, params, body, raw, retry=False)
+            raise
+
+    def beat(self, path, position, kind, live_assist):
+        """Called from the window every few seconds and at each new item; the work runs on its own thread."""
+        if not path or not os.path.isfile(path) or not self.account.signed_in():
+            return
+        if not self.busy.acquire(blocking=False):
+            return
+        threading.Thread(target=self._beat, args=(path, position, kind, live_assist), daemon=True).start()
+
+    def _beat(self, path, position, kind, live_assist):
+        try:
+            answer = self.panel_call("POST", "/follow", body={"sha256": self.fingerprint(path), "position": round(position, 2),
+                                                             "kind": kind}) or {}
+            result = answer.get("result", "")
+            if result != self.last_result:
+                RUN_LOG.write("PANEL", f"Control panel: {result or 'no answer'} ({os.path.basename(path)})")
+                self.last_result = result
+            if result == "not_in_library" and kind == "song" and live_assist and path not in self.added:
+                self.added.add(path)
+                self.add_to_hot_ac(path)
+        except Exception as e:
+            if time.time() - self.last_error > 600:
+                self.last_error = time.time()
+                RUN_LOG.write("PANEL", f"Could not reach the control panel: {e}")
+        finally:
+            self.busy.release()
+
+    def hot_ac(self):
+        names = [n.strip().lower() for n in str(self.settings.value("panel_sync_music", "Hot AC") or "Hot AC").split(",") if n.strip()]
+        for c in self.categories() or []:
+            if c.get("type") == "music" and c.get("name", "").strip().lower() in names and c.get("folder"):
+                return c
+        return None
+
+    def add_to_hot_ac(self, path):
+        """A song the live DJ played that the panel did not have: a copy goes into Hot AC, Added live here (so Son
+        Vista Cloud keeps it in step) and straight to the panel's Hot AC."""
+        c = self.hot_ac()
+        if c is None:
+            RUN_LOG.write("PANEL", "A live song is not on the control panel, but there is no Hot AC category to add it to.")
+            return
+        folder = c["folder"]
+        if os.path.normcase(os.path.normpath(path)).startswith(os.path.normcase(os.path.normpath(folder)) + os.sep):
+            source = path
+        else:
+            dest_dir = os.path.join(folder, "Added live")
+            os.makedirs(dest_dir, exist_ok=True)
+            source = os.path.join(dest_dir, os.path.basename(path))
+            if not os.path.exists(source):
+                shutil.copy2(path, source)
+        rel = os.path.relpath(source, folder).replace(os.sep, "/")
+        made = self.panel_call("POST", "/categories", body={"name": c["name"], "type": "music"}) or {}
+        if not made.get("id"):
+            return
+        with open(source, "rb") as f:
+            data = f.read()
+        self.panel_call("PUT", "/files", params={"category": made["id"], "path": rel}, raw=data)
+        RUN_LOG.write("PANEL", f"Added to Hot AC for the control panel: {rel}")
 
 
 class AccountManager(QObject):
@@ -21623,10 +21789,15 @@ class BroadcastingApp(QWidget):
         self.sequence_player.category_library = self.category_library
         self.sequence_player.on_changed = self.on_sequence_changed
         self.sequence_player.on_item_ending = self.on_item_ending
+        self.sequence_player.on_item_started = self.on_break_item
         self.sequence_player.event_provider = lambda: self.event_library.event_at(datetime.now())
         self.scheduler = SchedulerEngine(self.settings, self.on_crossfade_start, self.update_status)
         self.scheduler.on_break_upcoming = self.on_break_upcoming
         self.account = AccountManager(self.settings)      # sign-in is always on; sign in under Settings, Account
+        self.panel_link = PanelLink(self.account, self.settings, lambda: self.category_library.categories)
+        self.panel_timer = QTimer(self)
+        self.panel_timer.timeout.connect(self.panel_heartbeat)
+        self.panel_timer.start(PANEL_BEAT_SECONDS * 1000)
         self.updates = UpdateManager(self.settings, self)  # looks for a newer version when the program opens (Settings, Version)
         self._update_flow = None
         self._update_thread = None
@@ -26276,6 +26447,30 @@ class BroadcastingApp(QWidget):
 
         # Tell every connected stream what is playing: artist, title and album.
         self.encoder_bank.push_metadata(get_track_metadata(track_path))
+        self.panel_heartbeat()
+
+    def on_break_item(self, path, slot):
+        """A break item starts: listeners see Radio imaging or Commercial break, not the file's own name."""
+        kind = panel_kind_of(path, self.category_library.categories, slot)
+        self.encoder_bank.push_metadata({"artist": "", "title": COMMERCIAL_TEXT if kind == "ad" else IMAGING_TEXT, "album": ""})
+        self.panel_heartbeat()
+
+    def panel_heartbeat(self):
+        """What is on the air and how far in, for the control panel (see PanelLink)."""
+        try:
+            sp = self.sequence_player
+            if sp.active and getattr(sp, "current_file", None):
+                path = sp.current_file
+                position = sp.player.position() / 1000.0
+                kind = panel_kind_of(path, self.category_library.categories, sp.slot)
+            else:
+                deck = self.rotation.deck_a if self.rotation.live_deck_name == "A" else self.rotation.deck_b
+                path = deck.current_track_path
+                position = deck.player.position() / 1000.0
+                kind = panel_kind_of(path, self.category_library.categories)
+            self.panel_link.beat(path, position, kind, bool(self.rotation.live_assist))
+        except Exception as e:
+            _log_exception(type(e), e, e.__traceback__)
 
     def on_track_ending(self):
         if not self.is_muted:               # while muted nothing beeps, in the tray or out of it
